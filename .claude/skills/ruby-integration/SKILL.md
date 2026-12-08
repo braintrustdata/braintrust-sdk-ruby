@@ -1,339 +1,103 @@
 ---
 name: ruby-integration
-description: This skill is for writing integrations to the Ruby SDK. Claude acts as the engineer implementing LLM provider or agentic framework integrations. Use when adding support for OpenAI-like providers, Anthropic-like providers, or agent frameworks. Covers TDD workflow, comprehensive testing (streaming/non-streaming/tokens/multimodal), defensive coding, MCP validation, and StandardRB compliance.
+description: Add a new LLM provider or agent framework integration to the Ruby SDK (lib/braintrust/contrib). Use when adding support for OpenAI-like providers, Anthropic-like providers, or agent frameworks. Covers the generator, appraisals, VCR cassettes, examples, and what the tests must cover.
 ---
 
 # Writing Ruby SDK Integrations
 
-**This skill is for writing integrations.** Claude acts as the Braintrust engineer implementing new integrations to the Ruby SDK.
+An integration is done when:
 
-## Reference Integrations
+- every library method that calls an LLM or AI service is traced, with the test coverage below;
+- tests pass under each of the gem's appraisals, including `<gem>-uninstalled`;
+- `bundle exec rake lint` passes;
+- the customer and internal examples run and print a permalink to the expected trace.
 
-Study existing integrations as examples:
-- **OpenAI**: `lib/braintrust/trace/contrib/openai.rb` (tests: `test/braintrust/trace/openai_test.rb`, example: `examples/openai.rb`)
-- **Anthropic**: `lib/braintrust/trace/contrib/anthropic.rb` (tests: `test/braintrust/trace/anthropic_test.rb`, example: `examples/anthropic.rb`)
+CI runs `rake ci` (lint + every appraisal) on Ruby 3.2, 3.3, 3.4 and 4.0, on Ubuntu and macOS.
 
-**Important Notes**:
-- **Examine the library thoroughly** - Study the library's documentation and source code to identify ALL critical methods that call LLMs/AI services. Plan to trace every method that makes API calls, not just the obvious ones.
-- Some integrations (e.g. ruby-llm) support multiple providers (e.g. OpenAI and Anthropic). Test all supported providers.
+## Start from the generator
 
-## Core Pattern: Module Prepending
-
-```ruby
-# frozen_string_literal: true
-
-module Braintrust
-  module Trace
-    module YourProvider
-      def self.wrap(client = nil, tracer_provider: nil)
-        tracer_provider ||= ::OpenTelemetry.tracer_provider
-
-        # Idempotent wrapping: check if already wrapped
-        return client if client && client.instance_variable_get(:@braintrust_wrapped)
-
-        # Support class-level wrapping: wrap() with no args wraps class globally
-        if client.nil?
-          # Class wrapping: YourProvider.prepend(wrapper)
-          # Instance wrapping: client.singleton_class.prepend(wrapper)
-        end
-
-        wrapper = Module.new do
-          define_method(:your_api_method) do |**params|
-            tracer = tracer_provider.tracer("braintrust")
-
-            tracer.in_span("your_provider.operation") do |span|
-              # IMPORTANT: Start span FIRST (before metadata extraction) for accurate timing
-              # 1. Capture input
-              set_json_attr(span, "braintrust.input_json", extract_input(params))
-
-              # 2. Set metadata (provider, model, endpoint, all params)
-              set_json_attr(span, "braintrust.metadata", {
-                "provider" => "your_provider",
-                "endpoint" => "/v1/endpoint",
-                "model" => params[:model]
-              }.compact)
-
-              # 3. Call original
-              response = super(**params)
-
-              # 4. Capture output
-              set_json_attr(span, "braintrust.output_json", extract_output(response))
-
-              # 5. Capture metrics (normalized tokens)
-              set_json_attr(span, "braintrust.metrics", parse_usage_tokens(response.usage))
-
-              response
-            end
-          end
-        end
-
-        client.your_api.singleton_class.prepend(wrapper)
-        client.instance_variable_set(:@braintrust_wrapped, true) if client
-        client
-      end
-
-      ## Code Organization
-
-      - Break large methods (>50 lines) into focused helpers
-      - Separate streaming/non-streaming into distinct handler methods (e.g., `handle_streaming_request`, `handle_non_streaming_request`)
-      - Extract metadata/input/output capture into helper methods (e.g., `extract_metadata`, `build_input_messages`, `capture_output`)
-
-      private
-
-      def self.set_json_attr(span, key, value)
-        span.set_attribute(key, JSON.generate(value)) if value
-      rescue => e
-        warn "Failed to serialize #{key}: #{e.message}"
-      end
-
-      def self.parse_usage_tokens(usage)
-        return {} unless usage
-        {
-          "prompt_tokens" => usage[:input_tokens] || usage[:prompt_tokens],
-          "completion_tokens" => usage[:output_tokens] || usage[:completion_tokens],
-          "tokens" => usage[:total_tokens]
-        }.compact
-      end
-    end
-  end
-end
+```bash
+rake contrib:generate NAME=your_provider AUTO_REGISTER=true   # see CONTRIBUTING.md for GEM_NAMES, MIN_VERSION, ...
 ```
 
-## Streaming Pattern
+This creates `lib/braintrust/contrib/<name>/{integration,patcher}.rb` and their tests from `templates/contrib/`, and registers the integration in `lib/braintrust/contrib.rb`. "Adding new integrations for AI Libraries" in `CONTRIBUTING.md` explains each piece. Users enable it with `Braintrust.instrument!(:<name>)` (all clients) or `Braintrust.instrument!(:<name>, target: client)` (one client).
 
-```ruby
-define_method(:stream) do |**params|
-  tracer = tracer_provider.tracer("braintrust")
-  aggregated_chunks = []
+Reference integrations, to match their structure (one instrumentation module per API surface under `instrumentation/`, shared helpers in `common.rb`):
 
-  span = tracer.start_span("your_provider.operation.stream")
-  set_json_attr(span, "braintrust.input_json", extract_input(params))
-  set_json_attr(span, "braintrust.metadata", extract_metadata(params))
+- **OpenAI** `lib/braintrust/contrib/openai/`: class- and instance-level patching, and streaming that attaches tracing state to the returned stream with `Contrib::Context` so the span is created as the stream is consumed.
+- **Anthropic** `lib/braintrust/contrib/anthropic/`: Anthropic-style token accounting, beta APIs.
+- **RubyLLM** `lib/braintrust/contrib/ruby_llm/`: a library that wraps several providers.
 
-  stream = begin
-    super(**params)
-  rescue => e
-    span.record_exception(e)
-    span.status = ::OpenTelemetry::Trace::Status.error("Error: #{e.message}")
-    span.finish
-    raise
-  end
+Tests are under `test/braintrust/contrib/<name>/`. Provider integrations have an `integration_helper.rb` with `skip_unless_<gem>!`, plus a cassette helper when cassettes are versioned (anthropic, ruby_llm).
 
-  original_each = stream.method(:each)
-  stream.define_singleton_method(:each) do |&block|
-    original_each.call do |chunk|
-      aggregated_chunks << chunk
-      block&.call(chunk)
-    end
-  rescue => e
-    span.record_exception(e)
-    span.status = ::OpenTelemetry::Trace::Status.error("Streaming error: #{e.message}")
-    raise
-  ensure
-    # CRITICAL: Always finish span even if stream partially consumed
-    unless aggregated_chunks.empty?
-      aggregated = aggregate_chunks(aggregated_chunks)
-      set_json_attr(span, "braintrust.output_json", aggregated)
-      set_json_attr(span, "braintrust.metrics", parse_usage_tokens(aggregated[:usage]))
-    end
-    span.finish
-  end
+## What to trace
 
-  stream
-end
+Read the library's docs and source to find every method that calls an LLM, not only the obvious one; calls through an untraced method silently disappear from users' logs.
+
+Libraries that wrap several providers (e.g. ruby_llm) should be tested with each provider they support. Their traces should match the direct provider integration (tools format, token metrics, output structure), so users see the same shape whichever library they call. Compare them side by side with `BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true`.
+
+Instrumentation must not change the library's behavior: return the original response, re-raise exceptions after recording them on the span, and pass every stream chunk through. A stream span must finish when the consumer stops early or the stream raises; otherwise the span is lost.
+
+## Token metrics
+
+Normalize usage to the metric names the other Braintrust SDKs use:
+
+- `prompt_tokens`, `completion_tokens`, `tokens` (total)
+- `prompt_cached_tokens`, `prompt_cache_creation_tokens` (if the provider reports cache use)
+- `completion_reasoning_tokens` (if the provider reports reasoning)
+
+For OpenAI-shaped usage, reuse `Support::OpenAI.parse_usage_tokens` (`lib/braintrust/contrib/support/openai.rb`). Anthropic adds cache tokens into `prompt_tokens` to match the TypeScript and Python SDKs (`lib/braintrust/contrib/anthropic/instrumentation/common.rb`).
+
+## Appraisals
+
+Optional gems are not in the main Gemfile, so the integration's tests skip until an appraisal installs the gem. Set this up before writing tests.
+
+Add the gem to `OPTIONAL_GEMS` in `Appraisals`: the oldest supported version, recent versions with API changes customers are likely to use, and `latest`. The `<gem>-uninstalled` appraisal is generated automatically. Then regenerate the committed gemfiles:
+
+```bash
+bundle exec appraisal generate
+bundle exec appraisal install
+bundle exec appraisal list
 ```
+
+Also add the integration to the `test:contrib` list and `appraisal_for` in `Rakefile` (and the `example` task in `mise.toml`), which map integrations to appraisals.
+
+## Test coverage (LLM providers)
+
+1. Non-streaming requests (input, output, metadata, metrics)
+2. Streaming requests (full consumption)
+3. Early stream termination (partial consumption)
+4. Errors (exception recorded on the span and re-raised)
+5. Every feature the provider supports: tool/function calling, images/vision, system messages, multi-turn history, and any provider-specific features
+6. Token usage edge cases (cached, reasoning tokens)
+7. Each API endpoint the integration traces
+8. The library's return values and behavior are unchanged
+9. The SDK loads and works without the gem (`<gem>-uninstalled`)
+
+## VCR cassettes
+
+Record cassettes as you write tests; recording needs real API keys in `.env` (add new keys to `.env.example`):
+
+```bash
+VCR_MODE=all bundle exec appraisal <appraisal> rake test           # Re-record all
+VCR_MODE=new_episodes bundle exec appraisal <appraisal> rake test  # Record new only
+VCR_OFF=true bundle exec appraisal <appraisal> rake test           # Skip VCR
+```
+
+If the gem's wire format changes between supported versions, keep a cassette folder per version and look cassettes up with a helper like `anthropic_cassette`; see "Cassettes for different integration versions" in `CONTRIBUTING.md`.
+
+`rake test` ignores `TEST=`; run one file with `bundle exec appraisal <appraisal> ruby -Ilib:test <file>`.
 
 ## Examples
 
 Write two examples:
-- **Customer example** (`examples/your_provider.rb`): Concise example demonstrating setup and basic usage
-- **Internal example** (`examples/internal/your_provider.rb`): Comprehensive example using every library feature
 
-Follow existing example patterns:
-- **Nest all API calls under a manual root span** (see `examples/openai.rb`):
-  ```ruby
-  tracer = OpenTelemetry.tracer_provider.tracer("your-provider-example")
-  root_span = nil
+- **Customer** (`examples/contrib/<name>/basic.rb`): concise setup and basic usage.
+- **Internal** (`examples/internal/contrib/<name>/`): exercises every library feature.
 
-  response = tracer.in_span("examples/your_provider.rb") do |span|
-    root_span = span
-    client.your_api.call(...)  # Automatically traced, nested under root_span
-  end
-  ```
-- Use consistent nomenclature for spans and projects
-- Print permalink at end: `Braintrust::Trace.permalink(root_span)`
+Follow `examples/contrib/openai/basic.rb`: nest API calls under a manual root span, use consistent span and project names, and print `Braintrust::Trace.permalink(root_span)` at the end. Run one with `rake example[path]`.
 
-## Required Components
+## Checking traces
 
-**Do in this order:**
-
-- [ ] **Appraisals FIRST**: Add to `Appraisals` file (latest + 2 recent + uninstalled), run `bundle exec appraisal generate`
-- [ ] **Tests**: `test/braintrust/trace/your_provider_test.rb`
-- [ ] **Integration**: `lib/braintrust/trace/contrib/your_provider.rb`
-- [ ] **VCR cassettes**: `test/fixtures/vcr_cassettes/your_provider/` (record as you write tests)
-- [ ] **Auto-load**: Add to `lib/braintrust/trace.rb` with `begin/rescue LoadError`
-- [ ] **Example**: `examples/your_provider.rb`
-- [ ] **Example**: `examples/internal/your_provider.rb` (comprehensive internal example)
-- [ ] **Env var**: Add to `.env.example` if needed
-
-## Test Coverage (LLM Providers)
-
-1. ✅ Non-streaming requests (basic + attributes + metrics)
-2. ✅ Streaming requests (full consumption)
-3. ✅ Early stream termination (partial consumption)
-4. ✅ Error handling (exception recording)
-5. ✅ **All critical features** - Test ALL provider capabilities:
-   - Tool/function calling (if supported)
-   - Images/vision (if supported)
-   - System messages (if supported)
-   - Multiple messages/chat history (if supported)
-   - Any other provider-specific features
-6. ✅ Token usage edge cases (cached, reasoning tokens)
-7. ✅ Multiple APIs (if provider has multiple endpoints)
-8. ✅ Verify we don't change the behaviour of the integration
-9. ✅ **LLM wrapper libraries** - If tracing a library that wraps LLM providers (e.g., ruby_llm→OpenAI), verify traces match the underlying provider exactly (tools format, token format, output structure). Compare side-by-side with `BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=1`
-
-## Appraisal Configuration (Set up FIRST)
-
-**CRITICAL**: Configure appraisal at the START, before writing tests. Test latest + 2 recent versions + uninstalled.
-
-**Step 1 - Add to `Appraisals` file:**
-
-```ruby
-# Appraisals file - ADD THIS FIRST
-appraise "your_provider-latest" do
-  gem "your_provider", ">= 2.0"
-end
-
-appraise "your_provider-1.5" do
-  gem "your_provider", "~> 1.5.0"
-end
-
-appraise "your_provider-1.0" do
-  gem "your_provider", "~> 1.0.0"
-end
-
-appraise "your_provider-uninstalled" do
-  remove_gem "your_provider"
-end
-```
-
-**Step 2 - Generate gemfiles:**
-```bash
-bundle exec appraisal generate
-```
-
-**Step 3 - Use appraisal for ALL test runs:**
-```bash
-bundle exec appraisal rake test   # Run all scenarios (use this in TDD cycle)
-```
-
-**Determine versions**: Check release history, focus on API changes, include customer-likely versions.
-
-## Testing Tools & Validation
-
-Use multiple testing approaches to validate your integration:
-
-### 1. Unit Tests (Primary)
-- **Location**: `test/braintrust/trace/your_provider_test.rb`
-- **Purpose**: Test all code paths, edge cases, and error handling
-- **Run**: `bundle exec appraisal rake test`
-- **Coverage**: Track with `bundle exec rake coverage` (>90% line, >80% branch)
-
-### 2. Console Log Inspection
-- **Purpose**: Quickly verify trace structure during development
-- **Usage**:
-  ```bash
-  BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true bundle exec ruby examples/your_provider.rb
-  ```
-- **Verify**: Check span hierarchy, attributes, and parent/child relationships
-
-### 3. Braintrust MCP Server (Integration Testing)
-- **Purpose**: Query and inspect traces in the Braintrust platform
-- **Setup**: Should be auto-configured in Docker environment
-- **Commands**:
-  ```ruby
-  # List recent traces
-  mcp__braintrust__list_recent_objects(object_type: "project_logs", limit: 10)
-
-  # Inspect specific span
-  mcp__braintrust__resolve_object(object_type: "project_logs", object_id: "span_id")
-
-  # BTQL query
-  mcp__braintrust__btql_query(query: "SELECT * FROM project_logs WHERE metadata.provider = 'your_provider'")
-  ```
-- **Verify attributes**: `input`, `output`, `metadata`, `metrics`, `span_attributes.braintrust.parent`, `span_attributes.braintrust.org`
-
-### 4. Examples (Manual Testing)
-- **Customer example**: `bundle exec ruby examples/your_provider.rb`
-- **Internal example**: `bundle exec ruby examples/internal/your_provider.rb`
-- **Purpose**: End-to-end validation of real API calls
-
-### Testing Workflow
-1. **TDD cycle**: Write unit test → implement → run `bundle exec appraisal rake test`
-2. **Console log**: Use `BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true` to debug span structure
-3. **MCP validation**: Query traces with Braintrust MCP server
-4. **Examples**: Run examples to verify end-to-end behavior
-
-## TDD Workflow (CRITICAL)
-
-**After EVERY major change**: test → lint → fix → commit cycle
-
-1. **Create todo list** at start
-2. **Write one failing test**
-3. **Implement minimal code** to pass
-4. **Run tests with appraisal**: `bundle exec appraisal rake test`
-5. **Lint**: `bundle exec rake lint` (fix with `rake lint:fix`)
-6. **Verify with MCP** tools
-7. **Refactor** if needed
-8. **Repeat cycle** for: basic → attributes → streaming → errors → tokens → multimodal
-
-## Defensive Coding
-
-- ✅ Nil checks (`return {} unless usage`)
-- ✅ Safe navigation (`params[:model] || "unknown"`)
-- ✅ Compact hashes (`.compact`)
-- ✅ Error handling (`begin/rescue/ensure`)
-- ✅ JSON safety (rescue in `set_json_attr`)
-- ✅ Graceful gem loading (`rescue LoadError`)
-
-## StandardRB & CI
-
-Lint after every change (part of TDD cycle):
-```bash
-bundle exec rake lint          # Check StandardRB
-bundle exec rake lint:fix      # Auto-fix
-```
-
-Coverage target (check periodically):
-```bash
-bundle exec rake coverage      # >90% line, >80% branch
-```
-
-**CI requirements**: StandardRB + tests on Ruby 3.2/3.3/3.4 + Ubuntu/macOS + all appraisal scenarios
-
-## Token Normalization
-
-Use shared `TokenParser.parse_usage_tokens(usage)` in `lib/braintrust/trace/token_parser.rb` to normalize tokens:
-- `prompt_tokens` (input)
-- `completion_tokens` (output)
-- `tokens` (total, includes cache_creation_tokens)
-- `prompt_cached_tokens` (if cached)
-- `prompt_cache_creation_tokens` (if cache created)
-- `completion_reasoning_tokens` (if reasoning)
-
-## VCR Cassettes
-
-```bash
-VCR_MODE=all bundle exec rake test           # Re-record all
-VCR_MODE=new_episodes bundle exec rake test  # Record new only
-VCR_OFF=true bundle exec rake test           # Skip VCR
-```
-
-## Reference Files
-
-- Integrations: `lib/braintrust/trace/contrib/{openai,anthropic}.rb`
-- Tests: `test/braintrust/trace/{openai,anthropic}_test.rb`
-- Test helpers: `test/test_helper.rb`
-- Examples: `examples/{openai,anthropic}.rb`
-- Config: `Rakefile`, `Appraisals`, `.github/workflows/ci.yml`
+- `BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true` prints spans locally, to check hierarchy, attributes, and parent/child relationships.
+- If the Braintrust MCP server is configured (`scripts/claude-docker.sh` sets it up), query the logged spans to check `input`, `output`, `metadata`, `metrics`, and `span_attributes` as they reached Braintrust.

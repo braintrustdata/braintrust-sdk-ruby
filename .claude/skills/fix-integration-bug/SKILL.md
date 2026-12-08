@@ -1,92 +1,50 @@
 ---
 name: fix-integration-bug
-description: Workflow for fixing bugs in Ruby SDK integrations. Covers reproducing the bug, using appraisals, adding test cases, and TDD-based fixes.
+description: Fix a bug in an existing Ruby SDK integration (lib/braintrust/contrib). Covers reproducing it under the right appraisal, adding a failing test, and checking every supported gem version.
 ---
 
 # Fixing Integration Bugs
 
-**This skill is for fixing bugs in existing integrations.** Follow this workflow to reproduce, test, and fix integration issues.
+The fix is done when a test that failed before the fix passes under every appraisal for the integration's gem (e.g. `anthropic-min`, `anthropic-1-11`, `anthropic-2-0`, `anthropic`, `anthropic-uninstalled`), and `bundle exec rake lint` passes. CI runs every appraisal, so a fix that only works on the latest gem version will fail there.
 
-## 1. Reproduce the Bug
+## Where things live
 
-First, understand and reproduce the issue:
+Replace `<name>` with the integration (`openai`, `ruby_openai`, `anthropic`, `ruby_llm`, `roast`):
+
+- Integration: `lib/braintrust/contrib/<name>/` (`instrumentation/` holds the wrapped methods)
+- Tests: `test/braintrust/contrib/<name>/`
+- Examples: `examples/contrib/<name>/` (customer), `examples/internal/contrib/<name>/` (every feature)
+- VCR cassettes: resolved by the test's cassette helper, e.g. `anthropic_cassette("basic_message")` in `integration_helper.rb`. Gems whose wire format changed between versions keep a folder per version under `test/fixtures/vcr_cassettes/contrib/<gem>/`; see `CONTRIBUTING.md`.
+
+## Reproducing
+
+Console logging prints the spans an integration emits:
 
 ```bash
-# Run with console logging to see actual trace output
-BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true bundle exec appraisal provider ruby examples/provider.rb
+BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true bundle exec appraisal <appraisal> ruby examples/internal/contrib/<name>/basic.rb
 
-# Or create a minimal reproduction script
-BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true bundle exec appraisal provider ruby -e '
+# Or a minimal script
+BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true bundle exec appraisal <appraisal> ruby -e '
   require "braintrust"
   # minimal reproduction code
 '
 ```
 
-## 2. Appraisal Commands
+If the bug only shows up on some gem versions, run the reproduction under each version's appraisal (`bundle exec appraisal list`).
 
-Test against specific gem versions:
+If the Braintrust MCP server is configured (`scripts/claude-docker.sh` sets it up), you can also query the logged spans to see what reached Braintrust.
+
+## Appraisal commands
 
 ```bash
-# Install dependencies for all appraisals
-bundle exec appraisal install
-
-# Run tests for specific appraisal
-bundle exec appraisal provider rake test
-
-# Run single test file
-bundle exec appraisal provider rake test TEST=test/braintrust/trace/provider_test.rb
-
-# Run with specific seed (useful for reproducing flaky test failures from CI)
-bundle exec appraisal provider rake test[12345]
-
-# Run all appraisals
-bundle exec appraisal rake test
-
-# Re-record VCR cassettes
-VCR_MODE=all bundle exec appraisal provider rake test
+bundle exec appraisal install                    # Install dependencies for all appraisals
+bundle exec appraisal <appraisal> rake test      # All tests for one appraisal
+bundle exec appraisal <appraisal> ruby -Ilib:test test/braintrust/contrib/<name>/integration_test.rb  # One file (rake test ignores TEST=)
+bundle exec appraisal <appraisal> rake test[12345]  # Reproduce a CI failure with its seed
+bundle exec appraisal rake test                  # Every appraisal
+VCR_MODE=all bundle exec appraisal <appraisal> rake test  # Re-record cassettes (needs real API keys in .env)
 ```
 
-## 3. Add Failing Test Case
+## Examples
 
-Write a test that reproduces the bug:
-
-```ruby
-def test_bug_description
-  # Arrange: Set up the scenario that triggers the bug
-
-  # Act: Call the method
-
-  # Assert: Verify expected behavior (this should FAIL initially)
-end
-```
-
-## 4. Add Example Case (if applicable)
-
-Add a case to the internal example that exercises the buggy code path:
-
-- **Location**: `examples/internal/provider.rb`
-- **Purpose**: Demonstrates the fix works end-to-end
-- Follow existing example patterns (nest under root span, print output)
-
-## 5. TDD Fix Cycle
-
-1. Run failing test: `bundle exec appraisal provider rake test`
-2. Implement minimal fix in `lib/braintrust/trace/contrib/provider.rb`
-3. Run tests again (should pass)
-4. Lint: `bundle exec rake lint:fix`
-5. Run all appraisals: `bundle exec appraisal rake test`
-
-## 6. Verify with MCP
-
-Query traces to confirm the fix:
-
-```ruby
-mcp__braintrust__btql_query(query: "SELECT input, output, metrics FROM project_logs LIMIT 5")
-```
-
-## Reference Files
-
-- Integrations: `lib/braintrust/trace/contrib/{openai,anthropic,ruby_llm}.rb`
-- Tests: `test/braintrust/trace/{openai,anthropic,ruby_llm}_test.rb`
-- Examples: `examples/internal/{openai,anthropic,ruby_llm}.rb`
-- VCR cassettes: `test/fixtures/vcr_cassettes/provider/`
+If the bug is in a code path the internal examples don't exercise, add a case to `examples/internal/contrib/<name>/`. Follow the existing examples: nest calls under the root span and print the permalink. `rake example[path]` runs one with the right appraisal.
