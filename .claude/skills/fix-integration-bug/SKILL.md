@@ -13,12 +13,12 @@ Replace `<name>` with the integration (`openai`, `ruby_openai`, `anthropic`, `ru
 
 - Integration: `lib/braintrust/contrib/<name>/` (`instrumentation/` holds the wrapped methods)
 - Tests: `test/braintrust/contrib/<name>/`
-- Examples: `examples/contrib/<name>/` (customer), `examples/internal/contrib/<name>/` (every feature)
+- Examples: `examples/contrib/<name>/` (customer), `examples/internal/contrib/<name>/` (every feature; roast has no internal examples)
 - VCR cassettes: resolved by the test's cassette helper, e.g. `anthropic_cassette("basic_message")` in `integration_helper.rb`. Gems whose wire format changed between versions keep a folder per version under `test/fixtures/vcr_cassettes/contrib/<gem>/`; see `CONTRIBUTING.md`.
 
 ## Reproducing
 
-Console logging prints the spans an integration emits:
+Console logging prints the spans an integration emits. For roast, run `examples/contrib/roast/basic.rb` instead:
 
 ```bash
 BRAINTRUST_ENABLE_TRACE_CONSOLE_LOG=true bundle exec appraisal <appraisal> ruby examples/internal/contrib/<name>/basic.rb
