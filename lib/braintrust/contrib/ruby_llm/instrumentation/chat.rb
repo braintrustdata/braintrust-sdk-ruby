@@ -15,9 +15,6 @@ module Braintrust
         # Chat instrumentation for RubyLLM.
         # Wraps the method that makes one chat request, and execute_tool(), to create spans.
         module Chat
-          TOOL_RESPONSE_RECORDER = ::OpenTelemetry::Context.create_key("braintrust.ruby_llm.tool_response_recorder")
-          private_constant :TOOL_RESPONSE_RECORDER
-
           def self.included(base)
             # Guard against double-wrapping
             return if applied?(base)
@@ -34,20 +31,9 @@ module Braintrust
           # tool execution create nested spans.
           module CompleteTracing
             def complete(&block)
-              unless tracing_enabled?
-                return ::OpenTelemetry::Context.with_value(TOOL_RESPONSE_RECORDER, nil) { super(&block) }
-              end
+              return block ? super : super() unless tracing_enabled?
 
-              trace_chat_request(block, record_tool_response: true) { |wrapper| super(&wrapper) }
-            end
-
-            private
-
-            # complete() can return the response from a recursive request. This method
-            # receives the current request's response before running tools or recursing.
-            def handle_tool_calls(response, &)
-              ::OpenTelemetry::Context.value(TOOL_RESPONSE_RECORDER)&.call(self, response)
-              super
+              trace_chat_request(block) { |wrapper| super(&wrapper) }
             end
           end
 
@@ -85,14 +71,14 @@ module Braintrust
 
             # Traces one chat request. Yields the streaming wrapper block, or nil when not
             # streaming, for the caller to pass to super.
-            def trace_chat_request(block, record_tool_response: false)
+            def trace_chat_request(block)
               tracer = Braintrust::Contrib.tracer_for(self)
 
               tracer.in_span("ruby_llm.chat") do |span|
                 if block
                   handle_streaming_complete(span, block) { |&wrapper| yield wrapper }
                 else
-                  handle_non_streaming_complete(span, record_tool_response: record_tool_response) { yield nil }
+                  handle_non_streaming_complete(span) { yield nil }
                 end
               end
             end
@@ -170,7 +156,7 @@ module Braintrust
             # Calls the provided block to invoke super() and returns the response.
             # @param span [OpenTelemetry::Trace::Span] the span to record to
             # @param super_caller [Proc] block that calls super()
-            def handle_non_streaming_complete(span, record_tool_response:, &super_caller)
+            def handle_non_streaming_complete(span, &super_caller)
               metadata = extract_metadata
               input_messages = build_input_messages
               Support::OTel.set_json_attr(span, "braintrust.input_json", input_messages) if input_messages.any?
@@ -181,41 +167,31 @@ module Braintrust
 
               begin
                 response = nil
-                request_tool_response = nil
                 time_to_first_token = Braintrust::Internal::Time.measure do
-                  response = if record_tool_response
-                    recorder = proc do |chat, tool_response|
-                      next unless chat.equal?(self) && ::OpenTelemetry::Trace.current_span.equal?(span)
+                  response = super_caller.call
+                end
 
-                      request_tool_response = tool_response
-                      set_response_model(span, metadata, tool_response)
-                    end
-                    ::OpenTelemetry::Context.with_value(TOOL_RESPONSE_RECORDER, recorder) { super_caller.call }
-                  else
-                    super_caller.call
+                # RubyLLM 2.x generate returns the response for this request. In 1.x,
+                # complete can return a later tool-loop response.
+                if respond_to?(:generate)
+                  # RubyLLM 2.0 exposes the serving model as Message#model.
+                  response_model_id = if response.respond_to?(:model_id)
+                    response.model_id
+                  elsif response.respond_to?(:model)
+                    response.model
+                  end
+                  if response_model_id
+                    Support::OTel.set_json_attr(span, "braintrust.metadata", metadata.merge("model" => response_model_id))
                   end
                 end
 
-                set_response_model(span, metadata, response) unless request_tool_response
-                capture_non_streaming_output(span, request_tool_response || response, messages_before_count, time_to_first_token)
+                capture_non_streaming_output(span, response, messages_before_count, time_to_first_token)
 
                 response
               rescue => e
                 span.record_exception(e)
                 span.status = ::OpenTelemetry::Trace::Status.error("RubyLLM error: #{e.message}")
                 raise
-              end
-            end
-
-            def set_response_model(span, metadata, response)
-              # RubyLLM 2.0 exposes the serving model as Message#model.
-              response_model_id = if response.respond_to?(:model_id)
-                response.model_id
-              elsif response.respond_to?(:model)
-                response.model
-              end
-              if response_model_id
-                Support::OTel.set_json_attr(span, "braintrust.metadata", metadata.merge("model" => response_model_id))
               end
             end
 
