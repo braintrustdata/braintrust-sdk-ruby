@@ -190,6 +190,30 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
     end
   end
 
+  def test_complete_records_metadata_when_provider_rejects_request
+    rig = setup_otel_test_rig
+    configure_ruby_llm_for_vcr
+
+    model = "gpt-4o-mini"
+    chat = RubyLLM.chat(model: model)
+    Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+    stub_request(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}).to_return(
+      status: 401,
+      headers: {"Content-Type" => "application/json"},
+      body: JSON.generate(error: {message: "Invalid API key", type: "invalid_request_error", code: "invalid_api_key"})
+    )
+
+    error = assert_raises(RubyLLM::Error) { chat.ask("Say 'test'") }
+    assert_includes error.message, "Invalid API key"
+
+    span = drain_chat_span(rig)
+    assert_equal OpenTelemetry::Trace::Status::ERROR, span.status.code
+    metadata = JSON.parse(span.attributes.fetch("braintrust.metadata"))
+    assert_equal model, metadata["model"]
+    assert_equal "ruby_llm", metadata["provider"]
+  end
+
   # --- #complete (streaming) ---
 
   def test_streaming_complete_creates_span
