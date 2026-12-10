@@ -175,7 +175,8 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert span.attributes.key?("braintrust.metadata")
       metadata = JSON.parse(span.attributes["braintrust.metadata"])
       assert_equal "ruby_llm", metadata["provider"]
-      assert_equal "gpt-4o-mini", metadata["model"]
+      expected_model = (ruby_llm_major >= 2) ? "gpt-4o-mini-2024-07-18" : "gpt-4o-mini"
+      assert_equal expected_model, metadata["model"]
 
       # Verify braintrust.metrics contains token usage
       assert span.attributes.key?("braintrust.metrics")
@@ -188,6 +189,74 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert metrics.key?("time_to_first_token"), "Should have time_to_first_token metric"
       assert metrics["time_to_first_token"] >= 0, "time_to_first_token should be non-negative"
     end
+  end
+
+  def test_complete_records_model_when_callback_changes_chat_model
+    VCR.use_cassette(ruby_llm_cassette("basic_chat")) do
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini")
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+      callback = chat.respond_to?(:after_message) ? :after_message : :on_end_message
+      chat.public_send(callback) { |message| chat.with_model("gpt-4o") if message.role == :assistant }
+
+      chat.ask("Say 'test'")
+
+      assert_equal "gpt-4o", chat.model.id
+      metadata = JSON.parse(drain_chat_span(rig).attributes.fetch("braintrust.metadata"))
+      expected_model = (ruby_llm_major >= 2) ? "gpt-4o-mini-2024-07-18" : "gpt-4o-mini"
+      assert_equal expected_model, metadata.fetch("model")
+      assert_requested(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}) { |request|
+        JSON.parse(request.body).fetch("model") == "gpt-4o-mini"
+      }
+    end
+  end
+
+  def test_complete_records_metadata_when_provider_rejects_request
+    rig = setup_otel_test_rig
+    configure_ruby_llm_for_vcr
+
+    model = "gpt-4o-mini"
+    chat = RubyLLM.chat(model: model)
+    Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+    stub_request(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}).to_return(
+      status: 401,
+      headers: {"Content-Type" => "application/json"},
+      body: JSON.generate(error: {message: "Invalid API key", type: "invalid_request_error", code: "invalid_api_key"})
+    )
+
+    error = assert_raises(RubyLLM::Error) { chat.ask("Say 'test'") }
+    assert_includes error.message, "Invalid API key"
+
+    span = drain_chat_span(rig)
+    assert_equal OpenTelemetry::Trace::Status::ERROR, span.status.code
+    metadata = JSON.parse(span.attributes.fetch("braintrust.metadata"))
+    assert_equal model, metadata["model"]
+    assert_equal "ruby_llm", metadata["provider"]
+  end
+
+  def test_complete_keeps_request_model_when_response_model_is_missing
+    skip "RubyLLM 2.x response model" if ruby_llm_major < 2
+
+    rig = setup_otel_test_rig
+    configure_ruby_llm_for_vcr
+
+    model = "gpt-4o-mini"
+    chat = RubyLLM.chat(model: model)
+    Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+    stub_request(:post, "https://api.openai.com/v1/responses").to_return(
+      headers: {"Content-Type" => "application/json"},
+      body: JSON.generate(status: "completed", output: [{type: "message", role: "assistant", content: [{type: "output_text", text: "Test."}]}])
+    )
+
+    response = chat.ask("Say 'test'")
+
+    assert_equal "Test.", response.content
+    metadata = JSON.parse(drain_chat_span(rig).attributes.fetch("braintrust.metadata"))
+    assert_equal model, metadata.fetch("model")
   end
 
   # --- #complete (streaming) ---
@@ -242,6 +311,54 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
   end
 
   # --- Tool calling ---
+
+  def test_ruby_llm_1_records_each_requested_model_during_tool_recursion
+    skip "RubyLLM 1.x tool loop" unless ruby_llm_major == 1
+
+    with_weather_test_tool do |tool_class|
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini").with_tools(tool_class)
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+      callback = chat.respond_to?(:after_message) ? :after_message : :on_end_message
+      chat.public_send(callback) { |message| chat.with_model("gpt-4o") if message.tool_call? }
+
+      endpoint = "https://api.openai.com/v1/chat/completions"
+      headers = {"Content-Type" => "application/json"}
+      first_request = stub_request(:post, endpoint).with(body: hash_including("model" => "gpt-4o-mini")).to_return(
+        headers: headers,
+        body: JSON.generate(model: "gpt-4o-mini-2024-07-18", usage: {prompt_tokens: 11, completion_tokens: 3}, choices: [{
+          finish_reason: "tool_calls",
+          message: {role: "assistant", tool_calls: [{
+            id: "call_weather",
+            type: "function",
+            function: {name: "weather_test", arguments: JSON.generate(location: "San Francisco")}
+          }]}
+        }])
+      )
+      follow_up_request = stub_request(:post, endpoint).with(body: hash_including("model" => "gpt-4o")).to_return(
+        headers: headers,
+        body: JSON.generate(model: "gpt-4o-2024-08-06", usage: {prompt_tokens: 21, completion_tokens: 5}, choices: [{
+          finish_reason: "stop",
+          message: {role: "assistant", content: "It is sunny in San Francisco."}
+        }])
+      )
+
+      response = chat.ask("What's the weather like in San Francisco?")
+
+      assert_equal "It is sunny in San Francisco.", response.content
+      assert_requested first_request, times: 1
+      assert_requested follow_up_request, times: 1
+
+      chat_spans = rig.drain.select { |span| span.name == "ruby_llm.chat" }
+      assert_equal 2, chat_spans.length
+      first_span = chat_spans.find { |span| span.parent_span_id == OpenTelemetry::Trace::INVALID_SPAN_ID }
+      follow_up_span = chat_spans.find { |span| span.parent_span_id == first_span.span_id }
+      assert_equal "gpt-4o-mini", JSON.parse(first_span.attributes.fetch("braintrust.metadata")).fetch("model")
+      assert_equal "gpt-4o", JSON.parse(follow_up_span.attributes.fetch("braintrust.metadata")).fetch("model")
+    end
+  end
 
   def test_tool_calling_creates_chat_and_tool_spans
     skip "Tool calling test requires ruby_llm >= 1.9" unless self.class.supports_tool_calling?
@@ -471,7 +588,8 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
 
       metadata = JSON.parse(span.attributes["braintrust.metadata"])
       assert_equal "ruby_llm", metadata["provider"]
-      assert_equal "gpt-4o-mini", metadata["model"]
+      expected_model = (ruby_llm_major >= 2) ? "gpt-4o-mini-2024-07-18" : "gpt-4o-mini"
+      assert_equal expected_model, metadata["model"]
     end
   end
 

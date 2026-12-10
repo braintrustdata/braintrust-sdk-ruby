@@ -160,6 +160,8 @@ module Braintrust
               metadata = extract_metadata
               input_messages = build_input_messages
               Support::OTel.set_json_attr(span, "braintrust.input_json", input_messages) if input_messages.any?
+              # Capture the request settings before callbacks can change the chat for a later request.
+              Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
               messages_before_count = messages&.length || 0
 
@@ -169,8 +171,21 @@ module Braintrust
                   response = super_caller.call
                 end
 
+                # RubyLLM 2.x generate returns the response for this request. In 1.x,
+                # complete can return a later tool-loop response.
+                if respond_to?(:generate)
+                  # RubyLLM 2.0 exposes the serving model as Message#model.
+                  response_model_id = if response.respond_to?(:model_id)
+                    response.model_id
+                  elsif response.respond_to?(:model)
+                    response.model
+                  end
+                  if response_model_id
+                    Support::OTel.set_json_attr(span, "braintrust.metadata", metadata.merge("model" => response_model_id))
+                  end
+                end
+
                 capture_non_streaming_output(span, response, messages_before_count, time_to_first_token)
-                Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
                 response
               rescue => e
