@@ -190,6 +190,27 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
     end
   end
 
+  def test_complete_metadata_matches_request_when_response_callback_changes_model
+    VCR.use_cassette(ruby_llm_cassette("basic_chat")) do
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini")
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+      callback = chat.respond_to?(:after_message) ? :after_message : :on_end_message
+      chat.public_send(callback) { |message| chat.with_model("gpt-4o") if message.role == :assistant }
+
+      chat.ask("Say 'test'")
+
+      assert_equal "gpt-4o", chat.model.id
+      metadata = JSON.parse(drain_chat_span(rig).attributes.fetch("braintrust.metadata"))
+      assert_equal "gpt-4o-mini", metadata.fetch("model")
+      assert_requested(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}) { |request|
+        JSON.parse(request.body).fetch("model") == metadata.fetch("model")
+      }
+    end
+  end
+
   def test_complete_records_metadata_when_provider_rejects_request
     rig = setup_otel_test_rig
     configure_ruby_llm_for_vcr
