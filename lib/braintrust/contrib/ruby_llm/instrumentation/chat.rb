@@ -160,6 +160,7 @@ module Braintrust
               metadata = extract_metadata
               input_messages = build_input_messages
               Support::OTel.set_json_attr(span, "braintrust.input_json", input_messages) if input_messages.any?
+              Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
               messages_before_count = messages&.length || 0
 
@@ -170,7 +171,6 @@ module Braintrust
                 end
 
                 capture_non_streaming_output(span, response, messages_before_count, time_to_first_token)
-                Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
                 response
               rescue => e
