@@ -175,7 +175,7 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert span.attributes.key?("braintrust.metadata")
       metadata = JSON.parse(span.attributes["braintrust.metadata"])
       assert_equal "ruby_llm", metadata["provider"]
-      assert_equal "gpt-4o-mini", metadata["model"]
+      assert_equal "gpt-4o-mini-2024-07-18", metadata["model"]
 
       # Verify braintrust.metrics contains token usage
       assert span.attributes.key?("braintrust.metrics")
@@ -190,7 +190,7 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
     end
   end
 
-  def test_complete_metadata_matches_request_when_response_callback_changes_model
+  def test_complete_records_response_model_when_callback_changes_chat_model
     VCR.use_cassette(ruby_llm_cassette("basic_chat")) do
       rig = setup_otel_test_rig
       configure_ruby_llm_for_vcr
@@ -204,9 +204,9 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
 
       assert_equal "gpt-4o", chat.model.id
       metadata = JSON.parse(drain_chat_span(rig).attributes.fetch("braintrust.metadata"))
-      assert_equal "gpt-4o-mini", metadata.fetch("model")
+      assert_equal "gpt-4o-mini-2024-07-18", metadata.fetch("model")
       assert_requested(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}) { |request|
-        JSON.parse(request.body).fetch("model") == metadata.fetch("model")
+        JSON.parse(request.body).fetch("model") == "gpt-4o-mini"
       }
     end
   end
@@ -233,6 +233,36 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
     metadata = JSON.parse(span.attributes.fetch("braintrust.metadata"))
     assert_equal model, metadata["model"]
     assert_equal "ruby_llm", metadata["provider"]
+  end
+
+  def test_complete_keeps_request_model_when_response_model_is_missing
+    rig = setup_otel_test_rig
+    configure_ruby_llm_for_vcr
+
+    model = "gpt-4o-mini"
+    chat = RubyLLM.chat(model: model)
+    Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+    if ruby_llm_major >= 2
+      path = "responses"
+      body = {status: "completed", output: [{type: "message", role: "assistant", content: [{type: "output_text", text: "Test."}]}]}
+    else
+      path = "chat/completions"
+      body = {
+        choices: [{message: {role: "assistant", content: "Test."}, finish_reason: "stop"}],
+        usage: {prompt_tokens: 4, completion_tokens: 2}
+      }
+    end
+    stub_request(:post, "https://api.openai.com/v1/#{path}").to_return(
+      headers: {"Content-Type" => "application/json"},
+      body: JSON.generate(body)
+    )
+
+    response = chat.ask("Say 'test'")
+
+    assert_equal "Test.", response.content
+    metadata = JSON.parse(drain_chat_span(rig).attributes.fetch("braintrust.metadata"))
+    assert_equal model, metadata.fetch("model")
   end
 
   # --- #complete (streaming) ---
@@ -287,6 +317,55 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
   end
 
   # --- Tool calling ---
+
+  def test_ruby_llm_1_records_the_model_that_served_each_tool_loop_request
+    skip "RubyLLM 1.x tool loop" unless ruby_llm_major == 1
+
+    with_weather_test_tool do |tool_class|
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini").with_tools(tool_class)
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+      chat.on_end_message { |message| chat.with_model("gpt-4o") if message.tool_call? }
+
+      endpoint = "https://api.openai.com/v1/chat/completions"
+      headers = {"Content-Type" => "application/json"}
+      first_request = stub_request(:post, endpoint).with(body: hash_including("model" => "gpt-4o-mini")).to_return(
+        headers: headers,
+        body: JSON.generate(model: "gpt-4o-mini-2024-07-18", usage: {prompt_tokens: 11, completion_tokens: 3}, choices: [{
+          finish_reason: "tool_calls",
+          message: {role: "assistant", tool_calls: [{
+            id: "call_weather",
+            type: "function",
+            function: {name: "weather_test", arguments: JSON.generate(location: "San Francisco")}
+          }]}
+        }])
+      )
+      follow_up_request = stub_request(:post, endpoint).with(body: hash_including("model" => "gpt-4o")).to_return(
+        headers: headers,
+        body: JSON.generate(model: "gpt-4o-2024-08-06", usage: {prompt_tokens: 21, completion_tokens: 5}, choices: [{
+          finish_reason: "stop",
+          message: {role: "assistant", content: "It is sunny in San Francisco."}
+        }])
+      )
+
+      response = chat.ask("What's the weather like in San Francisco?")
+
+      assert_equal "It is sunny in San Francisco.", response.content
+      assert_requested first_request, times: 1
+      assert_requested follow_up_request, times: 1
+
+      chat_spans = rig.drain.select { |span| span.name == "ruby_llm.chat" }
+      assert_equal 2, chat_spans.length
+      first_span = chat_spans.find { |span| span.parent_span_id == OpenTelemetry::Trace::INVALID_SPAN_ID }
+      follow_up_span = chat_spans.find { |span| span.parent_span_id == first_span.span_id }
+      assert_equal "gpt-4o-mini-2024-07-18", JSON.parse(first_span.attributes.fetch("braintrust.metadata")).fetch("model")
+      assert_equal "gpt-4o-2024-08-06", JSON.parse(follow_up_span.attributes.fetch("braintrust.metadata")).fetch("model")
+      assert_equal 11, JSON.parse(first_span.attributes.fetch("braintrust.metrics")).fetch("prompt_tokens")
+      assert_equal 21, JSON.parse(follow_up_span.attributes.fetch("braintrust.metrics")).fetch("prompt_tokens")
+    end
+  end
 
   def test_tool_calling_creates_chat_and_tool_spans
     skip "Tool calling test requires ruby_llm >= 1.9" unless self.class.supports_tool_calling?
@@ -516,7 +595,7 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
 
       metadata = JSON.parse(span.attributes["braintrust.metadata"])
       assert_equal "ruby_llm", metadata["provider"]
-      assert_equal "gpt-4o-mini", metadata["model"]
+      assert_equal "gpt-4o-mini-2024-07-18", metadata["model"]
     end
   end
 
