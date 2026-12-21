@@ -30,7 +30,6 @@ module Braintrust
       def initialize(endpoint:, api_key:)
         raise State::MissingAPIKeyError, "api_key is required" if api_key.nil? || api_key.empty?
 
-        # The OTLP exporter appends its own product identification.
         headers = Internal::Http::USER_AGENT_HEADERS.merge("Authorization" => "Bearer #{api_key}")
         super(endpoint: endpoint, headers: headers)
       end

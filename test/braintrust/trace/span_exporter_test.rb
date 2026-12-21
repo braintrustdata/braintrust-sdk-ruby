@@ -70,11 +70,11 @@ class Braintrust::Trace::SpanExporterTest < Minitest::Test
     request = stub_request(:post, endpoint)
       .with(headers: {
         "Authorization" => "Bearer #{@state.api_key}",
-        "Content-Type" => "application/x-protobuf"
+        "Content-Type" => "application/x-protobuf",
+        "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
       }) { |req|
-        Array(req.headers["User-Agent"]).any? do |user_agent|
-          user_agent.include?("braintrust-sdk-ruby/#{Braintrust::VERSION} OTel-OTLP-Exporter-Ruby/")
-        end
+        user_agent = Array(req.headers["User-Agent"]).join(" ")
+        user_agent.include?("OTel-OTLP-Exporter-Ruby/") && !user_agent.include?("braintrust-sdk-ruby/")
       }
       .to_return(status: 200)
     provider = OpenTelemetry::SDK::Trace::TracerProvider.new

@@ -15,7 +15,10 @@ class Braintrust::API::DatasetsTest < Minitest::Test
   def test_sends_sdk_user_agent_for_reads_and_inserts
     state = get_unit_test_state
     api = Braintrust::API.new(state: state)
-    headers = {"User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"}
+    headers = {
+      "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}",
+      "User-Agent" => Net::HTTP::Get.new("/")["User-Agent"]
+    }
     list = stub_request(:get, "#{state.api_url}/v1/dataset")
       .with(headers: headers)
       .to_return(body: '{"objects":[]}')

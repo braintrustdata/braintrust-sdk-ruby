@@ -42,7 +42,7 @@ module Braintrust
                 body: {token: "clerk-session-token"}.to_json,
                 headers: {
                   "Content-Type" => "application/json",
-                  "User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
+                  "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
                 }
               )
               .to_return(
