@@ -61,7 +61,7 @@ module Braintrust
         def execute_query(payload)
           uri = URI("#{@state.api_url}/btql")
 
-          request = Net::HTTP::Post.new(uri)
+          request = Net::HTTP::Post.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
           request["Content-Type"] = "application/json"
           request["Authorization"] = "Bearer #{@state.api_key!}"
           request["Accept"] = "application/x-jsonlines"

@@ -40,7 +40,10 @@ module Braintrust
             stub_request(:post, LOGIN_ENDPOINT)
               .with(
                 body: {token: "clerk-session-token"}.to_json,
-                headers: {"Content-Type" => "application/json"}
+                headers: {
+                  "Content-Type" => "application/json",
+                  "User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
+                }
               )
               .to_return(
                 status: 200,

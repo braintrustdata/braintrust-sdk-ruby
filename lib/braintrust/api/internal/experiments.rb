@@ -37,7 +37,7 @@ module Braintrust
           payload[:dataset_id] = dataset_id if dataset_id
           payload[:dataset_version] = dataset_version if dataset_version
 
-          request = Net::HTTP::Post.new(uri)
+          request = Net::HTTP::Post.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
           request["Content-Type"] = "application/json"
           request["Authorization"] = "Bearer #{@state.api_key!}"
           request.body = JSON.dump(payload)
@@ -58,7 +58,7 @@ module Braintrust
         def delete(id:)
           uri = URI("#{@state.api_url}/v1/experiment/#{id}")
 
-          request = Net::HTTP::Delete.new(uri)
+          request = Net::HTTP::Delete.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
           request["Authorization"] = "Bearer #{@state.api_key!}"
 
           response = Braintrust::Internal::Http.with_redirects(uri, request)

@@ -5,6 +5,7 @@ require "uri"
 require "zlib"
 require "stringio"
 require_relative "../logger"
+require_relative "../version"
 
 module Braintrust
   module Internal
@@ -12,6 +13,7 @@ module Braintrust
     # Drop-in enhancement for raw Net::HTTP request calls throughout the SDK.
     module Http
       DEFAULT_MAX_REDIRECTS = 5
+      USER_AGENT_HEADERS = {"User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}".freeze}.freeze
 
       # Execute an HTTP request, following redirects as needed.
       #
@@ -42,7 +44,12 @@ module Braintrust
 
           Log.debug("[HTTP] Following #{response.code} redirect to #{redirect_uri}")
 
-          request = build_redirect_request(response, redirect_uri, original_request, uri)
+          redirect_request = build_redirect_request(response, redirect_uri, original_request, uri)
+          # Carry the User-Agent across same-origin hops only. BTQL can redirect to signed storage.
+          if uri.origin == redirect_uri.origin && request["User-Agent"]
+            redirect_request["User-Agent"] = request["User-Agent"]
+          end
+          request = redirect_request
           uri = redirect_uri
           response = perform_request(uri, request)
         end

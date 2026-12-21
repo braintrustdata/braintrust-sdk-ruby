@@ -42,7 +42,7 @@ module Braintrust
           Log.debug("Login: attempting login with API key #{masked_key}, org #{org_name.inspect}, app URL #{app_url}")
 
           uri = URI("#{app_url}/api/apikey/login")
-          request = Net::HTTP::Post.new(uri)
+          request = Net::HTTP::Post.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
           request["Authorization"] = "Bearer #{api_key}"
 
           response = Braintrust::Internal::Http.with_redirects(uri, request)

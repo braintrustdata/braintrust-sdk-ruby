@@ -97,6 +97,7 @@ class Braintrust::Trace::AttachmentTest < Minitest::Test
 
   def test_from_url_fetches_remote_image
     stub = stub_request(:get, "https://example.com/image.png")
+      .with { |req| !req.headers["User-Agent"].to_s.include?("braintrust-sdk-ruby/") }
       .to_return(status: 200, body: @test_png_data, headers: {"Content-Type" => "image/png"})
 
     att = Braintrust::Trace::Attachment.from_url("https://example.com/image.png")

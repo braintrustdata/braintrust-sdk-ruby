@@ -12,6 +12,24 @@ class Braintrust::API::DatasetsTest < Minitest::Test
     Braintrust::API.new(state: state)
   end
 
+  def test_sends_sdk_user_agent_for_reads_and_inserts
+    state = get_unit_test_state
+    api = Braintrust::API.new(state: state)
+    headers = {"User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"}
+    list = stub_request(:get, "#{state.api_url}/v1/dataset")
+      .with(headers: headers)
+      .to_return(body: '{"objects":[]}')
+    insert = stub_request(:post, "#{state.api_url}/v1/dataset/dataset-id/insert")
+      .with(headers: headers)
+      .to_return(body: "{}")
+
+    api.datasets.list
+    api.datasets.insert(id: "dataset-id", events: [{input: "example"}])
+
+    assert_requested(list)
+    assert_requested(insert)
+  end
+
   def test_datasets_list_with_project_name
     VCR.use_cassette("datasets/list") do
       api = get_test_api

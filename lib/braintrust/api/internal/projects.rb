@@ -22,7 +22,7 @@ module Braintrust
         def create(name:)
           uri = URI("#{@state.api_url}/v1/project")
 
-          request = Net::HTTP::Post.new(uri)
+          request = Net::HTTP::Post.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
           request["Content-Type"] = "application/json"
           request["Authorization"] = "Bearer #{@state.api_key!}"
           request.body = JSON.dump({name: name})
@@ -43,7 +43,7 @@ module Braintrust
         def delete(id:)
           uri = URI("#{@state.api_url}/v1/project/#{id}")
 
-          request = Net::HTTP::Delete.new(uri)
+          request = Net::HTTP::Delete.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
           request["Authorization"] = "Bearer #{@state.api_key!}"
 
           response = Braintrust::Internal::Http.with_redirects(uri, request)
