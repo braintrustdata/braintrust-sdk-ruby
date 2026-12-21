@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "securerandom"
 require "test_helper"
 require "braintrust/eval"
 
