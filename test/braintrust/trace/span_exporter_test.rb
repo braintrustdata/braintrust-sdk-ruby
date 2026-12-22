@@ -65,6 +65,29 @@ class Braintrust::Trace::SpanExporterTest < Minitest::Test
     assert_equal 2, exporter.calls.length
   end
 
+  def test_sends_sdk_and_opentelemetry_user_agents_over_http
+    endpoint = "#{@state.api_url}/otel/v1/traces"
+    request = stub_request(:post, endpoint)
+      .with(headers: {
+        "Authorization" => "Bearer #{@state.api_key}",
+        "Content-Type" => "application/x-protobuf",
+        "x-bt-user-agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
+      }) { |req|
+        user_agent = Array(req.headers["User-Agent"]).join(" ")
+        user_agent.include?("OTel-OTLP-Exporter-Ruby/") && !user_agent.include?("braintrust-sdk-ruby/")
+      }
+      .to_return(status: 200)
+    provider = OpenTelemetry::SDK::Trace::TracerProvider.new
+    Braintrust::Trace.enable(provider, state: @state)
+
+    provider.tracer("test").in_span("test") {}
+    provider.force_flush
+
+    assert_requested(request)
+  ensure
+    provider&.shutdown
+  end
+
   def test_sets_x_bt_parent_header_per_group
     exporter = RecordingExporter.new
 

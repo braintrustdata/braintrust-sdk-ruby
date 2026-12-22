@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "opentelemetry/exporter/otlp"
+require_relative "../internal/http"
 require_relative "../state"
 require_relative "span_origin"
 require_relative "span_customization"
@@ -29,7 +30,8 @@ module Braintrust
       def initialize(endpoint:, api_key:)
         raise State::MissingAPIKeyError, "api_key is required" if api_key.nil? || api_key.empty?
 
-        super(endpoint: endpoint, headers: {"Authorization" => "Bearer #{api_key}"})
+        headers = Internal::Http::USER_AGENT_HEADERS.merge("Authorization" => "Bearer #{api_key}")
+        super(endpoint: endpoint, headers: headers)
       end
 
       def export(span_data, timeout: nil)

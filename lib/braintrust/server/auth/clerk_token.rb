@@ -2,6 +2,7 @@
 
 require "net/http"
 require "json"
+require_relative "../../internal/http"
 
 module Braintrust
   module Server
@@ -51,7 +52,7 @@ module Braintrust
           http = Net::HTTP.new(uri.host, uri.port)
           http.use_ssl = uri.scheme == "https"
 
-          request = Net::HTTP::Post.new(uri)
+          request = Braintrust::Internal::Http.braintrust_request(Net::HTTP::Post, uri)
           request["Content-Type"] = "application/json"
           request.body = JSON.dump({token: token})
 
