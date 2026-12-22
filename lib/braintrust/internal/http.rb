@@ -16,6 +16,11 @@ module Braintrust
       USER_AGENT_HEADER = "X-BT-User-Agent"
       USER_AGENT_HEADERS = {USER_AGENT_HEADER => "braintrust-sdk-ruby/#{Braintrust::VERSION}".freeze}.freeze
 
+      # Build a Net::HTTP request for a Braintrust endpoint.
+      def self.braintrust_request(request_class, uri)
+        request_class.new(uri, USER_AGENT_HEADERS)
+      end
+
       # Execute an HTTP request, following redirects as needed.
       #
       # @param uri [URI] The request URI

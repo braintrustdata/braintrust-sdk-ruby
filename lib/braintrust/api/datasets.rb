@@ -152,14 +152,14 @@ module Braintrust
         # Create request
         request = case method
         when :get
-          Net::HTTP::Get.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
+          Braintrust::Internal::Http.braintrust_request(Net::HTTP::Get, uri)
         when :post
-          req = Net::HTTP::Post.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
+          req = Braintrust::Internal::Http.braintrust_request(Net::HTTP::Post, uri)
           req["Content-Type"] = "application/json"
           req.body = JSON.dump(payload) if payload
           req
         when :delete
-          Net::HTTP::Delete.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
+          Braintrust::Internal::Http.braintrust_request(Net::HTTP::Delete, uri)
         else
           raise ArgumentError, "Unsupported HTTP method: #{method}"
         end

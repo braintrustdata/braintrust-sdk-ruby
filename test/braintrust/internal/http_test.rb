@@ -22,19 +22,17 @@ class Braintrust::Internal::HttpTest < Minitest::Test
   end
 
   def test_with_redirects_follows_303_to_different_host_with_get
+    signed_url = "https://s3.amazonaws.com/bucket/response.jsonl?X-Amz-Signature=test"
     api_stub = stub_request(:post, "https://api.example.com/btql")
       .with(headers: {"X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"})
-      .to_return(
-        status: 303,
-        headers: {"Location" => "https://s3.amazonaws.com/bucket/response.jsonl?X-Amz-Signature=test"}
-      )
+      .to_return(status: 303, headers: {"Location" => signed_url})
 
-    s3_stub = stub_request(:get, "https://s3.amazonaws.com/bucket/response.jsonl?X-Amz-Signature=test")
+    s3_stub = stub_request(:get, signed_url)
       .with { |req| req.headers["Authorization"].nil? && req.headers["X-Bt-User-Agent"].nil? }
       .to_return(status: 200, body: '{"id":"1"}')
 
     uri = URI("https://api.example.com/btql")
-    request = Net::HTTP::Post.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
+    request = Braintrust::Internal::Http.braintrust_request(Net::HTTP::Post, uri)
     request["Authorization"] = "Bearer secret-token"
     request["Content-Type"] = "application/json"
     request.body = '{"query":"test"}'
@@ -52,7 +50,7 @@ class Braintrust::Internal::HttpTest < Minitest::Test
   def test_with_redirects_preserves_auth_and_both_user_agents_for_same_origin
     headers = {
       "Authorization" => "Bearer secret-token",
-      "User-Agent" => "caller/1.0",
+      "uSeR-aGeNt" => "caller/1.0",
       "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
     }
     redirect_stub = stub_request(:get, "https://api.example.com/old")
@@ -67,9 +65,7 @@ class Braintrust::Internal::HttpTest < Minitest::Test
       .to_return(status: 200, body: "ok")
 
     uri = URI("https://api.example.com/old")
-    request = Net::HTTP::Get.new(uri, Braintrust::Internal::Http::USER_AGENT_HEADERS)
-    request["uSeR-aGeNt"] = "caller/1.0"
-    request["Authorization"] = "Bearer secret-token"
+    request = Net::HTTP::Get.new(uri, headers)
 
     Braintrust::Internal::Http.with_redirects(uri, request)
 
