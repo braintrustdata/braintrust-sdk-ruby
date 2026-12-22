@@ -16,7 +16,7 @@ class Braintrust::API::DatasetsTest < Minitest::Test
     state = get_unit_test_state
     api = Braintrust::API.new(state: state)
     headers = {
-      "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}",
+      "x-bt-user-agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}",
       "User-Agent" => Net::HTTP::Get.new("/")["User-Agent"]
     }
     list = stub_request(:get, "#{state.api_url}/v1/dataset")

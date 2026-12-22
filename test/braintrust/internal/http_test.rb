@@ -24,7 +24,7 @@ class Braintrust::Internal::HttpTest < Minitest::Test
   def test_with_redirects_follows_303_to_different_host_with_get
     signed_url = "https://s3.amazonaws.com/bucket/response.jsonl?X-Amz-Signature=test"
     api_stub = stub_request(:post, "https://api.example.com/btql")
-      .with(headers: {"X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"})
+      .with(headers: {"x-bt-user-agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"})
       .to_return(status: 303, headers: {"Location" => signed_url})
 
     s3_stub = stub_request(:get, signed_url)
@@ -51,7 +51,7 @@ class Braintrust::Internal::HttpTest < Minitest::Test
     headers = {
       "Authorization" => "Bearer secret-token",
       "uSeR-aGeNt" => "caller/1.0",
-      "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
+      "x-bt-user-agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
     }
     redirect_stub = stub_request(:get, "https://api.example.com/old")
       .with(headers: headers)

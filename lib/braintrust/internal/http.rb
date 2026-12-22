@@ -13,7 +13,7 @@ module Braintrust
     # Drop-in enhancement for raw Net::HTTP request calls throughout the SDK.
     module Http
       DEFAULT_MAX_REDIRECTS = 5
-      USER_AGENT_HEADER = "X-BT-User-Agent"
+      USER_AGENT_HEADER = "x-bt-user-agent"
       USER_AGENT_HEADERS = {USER_AGENT_HEADER => "braintrust-sdk-ruby/#{Braintrust::VERSION}".freeze}.freeze
 
       # Build a Net::HTTP request for a Braintrust endpoint.

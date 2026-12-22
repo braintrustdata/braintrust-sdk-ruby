@@ -71,7 +71,7 @@ class Braintrust::Trace::SpanExporterTest < Minitest::Test
       .with(headers: {
         "Authorization" => "Bearer #{@state.api_key}",
         "Content-Type" => "application/x-protobuf",
-        "X-BT-User-Agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
+        "x-bt-user-agent" => "braintrust-sdk-ruby/#{Braintrust::VERSION}"
       }) { |req|
         user_agent = Array(req.headers["User-Agent"]).join(" ")
         user_agent.include?("OTel-OTLP-Exporter-Ruby/") && !user_agent.include?("braintrust-sdk-ruby/")
