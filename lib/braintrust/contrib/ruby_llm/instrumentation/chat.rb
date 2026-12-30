@@ -132,6 +132,9 @@ module Braintrust
               Support::OTel.set_json_attr(span, "braintrust.input_json", input_messages) if input_messages.any?
               Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
+              messages_before_count = respond_to?(:messages) ? (messages&.length || 0) : 0
+              messages_before_last = respond_to?(:messages) ? messages&.last : nil
+
               # Wrapper block that RubyLLM calls once per chunk.
               # Aggregates chunks for span recording and forwards to user's block.
               wrapper = proc do |chunk|
@@ -143,7 +146,14 @@ module Braintrust
               begin
                 result = super_caller.call(&wrapper)
 
-                capture_streaming_output(span, aggregated_chunks, result, time_to_first_token)
+                capture_streaming_output(
+                  span,
+                  aggregated_chunks,
+                  result,
+                  messages_before_count,
+                  messages_before_last,
+                  time_to_first_token
+                )
                 result
               rescue => e
                 span.record_exception(e)
@@ -449,28 +459,74 @@ module Braintrust
             end
 
             # Capture streaming output and metrics
-            def capture_streaming_output(span, aggregated_chunks, result, time_to_first_token)
-              return if aggregated_chunks.empty?
+            def capture_streaming_output(span, aggregated_chunks, result, messages_before_count, messages_before_last, time_to_first_token)
+              return if aggregated_chunks.empty? && result.nil?
 
-              # Aggregate content from chunks
+              tool_call_msg = find_streamed_tool_call_message(result, messages_before_count, messages_before_last)
+              content = if tool_call_msg && !tool_call_msg.equal?(result)
+                extract_message_content(tool_call_msg)
+              else
+                extract_streamed_content(aggregated_chunks, result)
+              end
+
+              message = {
+                "role" => "assistant",
+                "content" => content
+              }
+              message["tool_calls"] = format_tool_calls(tool_call_msg.tool_calls) if tool_call_msg
+
+              output = [{
+                "index" => 0,
+                "message" => message,
+                "finish_reason" => message["tool_calls"] ? "tool_calls" : "stop"
+              }]
+              Support::OTel.set_json_attr(span, "braintrust.output_json", output)
+
+              # Set metrics (token usage + time_to_first_token)
+              # RubyLLM stores tokens directly in the response hash, not in a nested usage object
+              metrics = Common.message_usage_metrics(tool_call_msg)
+              metrics = Common.message_usage_metrics(result) if metrics.empty?
+              metrics["time_to_first_token"] = time_to_first_token if time_to_first_token
+              Support::OTel.set_json_attr(span, "braintrust.metrics", metrics) unless metrics.empty?
+            end
+
+            def find_streamed_tool_call_message(result, messages_before_count, messages_before_last)
+              if respond_to?(:messages) && messages
+                added = messages[messages_before_count..]&.find { |m| assistant_tool_calls?(m) }
+                return added if added
+              end
+
+              return unless result.respond_to?(:tool_calls) && result.tool_calls&.any?
+
+              # Resuming an unfinished reply replaces messages.last without growing messages.
+              last = respond_to?(:messages) ? messages&.last : nil
+              return last if !last.equal?(messages_before_last) && assistant_tool_calls?(last)
+
+              result
+            end
+
+            def assistant_tool_calls?(msg)
+              msg&.role.to_s == "assistant" && msg.respond_to?(:tool_calls) && msg.tool_calls&.any?
+            end
+
+            def extract_streamed_content(aggregated_chunks, result)
               # Extract text from Content objects if present (issue #71)
               aggregated_content = aggregated_chunks.map { |c|
                 content = c.respond_to?(:content) ? c.content : c.to_s
                 content = content.text if content.respond_to?(:text)
                 content
               }.join
+              return aggregated_content unless aggregated_content.empty?
 
-              output = [{
-                role: "assistant",
-                content: aggregated_content
-              }]
-              Support::OTel.set_json_attr(span, "braintrust.output_json", output)
+              extract_message_content(result)
+            end
 
-              # Set metrics (token usage + time_to_first_token)
-              # RubyLLM stores tokens directly in the response hash, not in a nested usage object
-              metrics = Common.message_usage_metrics(result)
-              metrics["time_to_first_token"] = time_to_first_token if time_to_first_token
-              Support::OTel.set_json_attr(span, "braintrust.metrics", metrics) unless metrics.empty?
+            def extract_message_content(msg)
+              return nil unless msg.respond_to?(:content) && msg.content
+
+              content = msg.content
+              content = content.text if content.respond_to?(:text)
+              (content.nil? || (content.respond_to?(:empty?) && content.empty?)) ? nil : content
             end
 
             # Capture non-streaming output and metrics

@@ -74,6 +74,128 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
 
     assert Chat.applied?(base)
   end
+
+  # --- streaming output edge cases ---
+
+  def test_streaming_captures_tool_calls_when_chunks_are_empty_and_result_is_present
+    rig = setup_otel_test_rig
+    tool_call = Struct.new(:id, :name, :arguments).new("call_1", "weather_test", {"location" => "SF"})
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(
+      :assistant, nil, {"call_1" => tool_call}, {input_tokens: 20, output_tokens: 5}
+    )
+    chat = build_fake_streaming_chat(messages: [], chunks: [], result: result, append: result, tracer_provider: rig.tracer_provider)
+
+    chat.generate { |_chunk| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    expected = [{
+      "index" => 0,
+      "message" => {
+        "role" => "assistant",
+        "content" => nil,
+        "tool_calls" => [{
+          "id" => "call_1",
+          "type" => "function",
+          "function" => {"name" => "weather_test", "arguments" => '{"location":"SF"}'}
+        }]
+      },
+      "finish_reason" => "tool_calls"
+    }]
+    assert_equal expected, JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
+    assert_equal 20, metrics["prompt_tokens"]
+    assert_equal 5, metrics["completion_tokens"]
+  end
+
+  def test_streaming_omits_output_and_metrics_when_chunks_empty_and_result_nil
+    rig = setup_otel_test_rig
+    chat = build_fake_streaming_chat(messages: [], chunks: [], result: nil, append: nil, tracer_provider: rig.tracer_provider)
+
+    chat.generate { |_chunk| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    refute span.attributes.key?("braintrust.output_json")
+    refute span.attributes.key?("braintrust.metrics")
+  end
+
+  def test_streaming_reads_tool_calls_from_replaced_last_message
+    rig = setup_otel_test_rig
+    prior_partial = Struct.new(:role, :content, :tool_calls).new(:assistant, "Partial", {})
+    raw_call = Struct.new(:id, :name, :arguments).new("raw_id", "weather_test", {"location" => "SF"})
+    reassigned_call = Struct.new(:id, :name, :arguments).new("reassigned_id", "weather_test", {"location" => "SF"})
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"raw_id" => raw_call}, {})
+    replaced = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"reassigned_id" => reassigned_call}, {})
+    chunk = Struct.new(:content).new(nil)
+    chat = build_fake_streaming_chat(
+      messages: [prior_partial],
+      chunks: [chunk],
+      result: result,
+      replace_last: replaced,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    assert_equal "reassigned_id", output.dig(0, "message", "tool_calls", 0, "id")
+  end
+
+  def test_streaming_ignores_stale_last_message_when_messages_not_mutated
+    rig = setup_otel_test_rig
+    stale_call = Struct.new(:id, :name, :arguments).new("stale_id", "old_tool", {})
+    stale_msg = Struct.new(:role, :content, :tool_calls).new(:assistant, nil, {"stale_id" => stale_call})
+    new_call = Struct.new(:id, :name, :arguments).new("new_id", "weather_test", {"location" => "SF"})
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"new_id" => new_call}, {})
+    chunk = Struct.new(:content).new(nil)
+    chat = build_fake_streaming_chat(
+      messages: [stale_msg],
+      chunks: [chunk],
+      result: result,
+      append: nil,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    assert_equal "new_id", output.dig(0, "message", "tool_calls", 0, "id")
+    assert_equal "weather_test", output.dig(0, "message", "tool_calls", 0, "function", "name")
+  end
+
+  private
+
+  def build_fake_streaming_chat(messages:, chunks:, result:, tracer_provider:, append: nil, replace_last: nil)
+    klass = Class.new do
+      attr_reader :messages, :model
+
+      def initialize(messages:, chunks:, result:, append:, replace_last:)
+        @messages = messages
+        @chunks = chunks
+        @result = result
+        @append = append
+        @replace_last = replace_last
+        @model = Struct.new(:id).new("gpt-4o-mini")
+      end
+
+      def generate(&block)
+        @chunks.each { |c| block&.call(c) }
+        if @replace_last
+          @messages[-1] = @replace_last
+        elsif @append
+          @messages << @append
+        end
+        @result
+      end
+
+      include Braintrust::Contrib::RubyLLM::Instrumentation::Chat
+    end
+
+    instance = klass.new(messages: messages, chunks: chunks, result: result, append: append, replace_last: replace_last)
+    Braintrust::Contrib::Context.set!(instance, tracer_provider: tracer_provider)
+    instance
+  end
 end
 
 # E2E tests for Chat instrumentation
@@ -284,10 +406,14 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       # Verify input
       assert span.attributes.key?("braintrust.input_json")
 
-      # Verify output was aggregated
+      # Verify output was aggregated in OpenAI choice format
       assert span.attributes.key?("braintrust.output_json")
       output = JSON.parse(span.attributes["braintrust.output_json"])
-      refute_nil output
+      assert_equal 1, output.length
+      assert_equal 0, output.dig(0, "index")
+      assert_equal "assistant", output.dig(0, "message", "role")
+      assert output.dig(0, "message", "content").length > 0
+      assert_equal "stop", output.dig(0, "finish_reason")
 
       # Verify metadata has stream flag
       assert span.attributes.key?("braintrust.metadata")
@@ -307,6 +433,150 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert metrics["prompt_tokens"] > 0, "Should have prompt_tokens > 0"
       assert metrics["completion_tokens"] > 0, "Should have completion_tokens > 0"
       assert metrics["tokens"] > 0, "Should have total tokens > 0"
+    end
+  end
+
+  def test_streaming_tool_calling_records_tool_calls_in_output
+    skip "Tool calling test requires ruby_llm >= 1.9" unless self.class.supports_tool_calling?
+
+    with_weather_test_tool do |tool_class|
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini").with_tools(tool_class)
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+      replies = if ruby_llm_major >= 2
+        [
+          openai_responses_tool_call_sse(
+            call_id: "call_weather_1",
+            name: "weather_test",
+            arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}',
+            input_tokens: 74,
+            output_tokens: 23
+          ),
+          openai_responses_text_sse(
+            text: "It is 72 degrees and sunny in San Francisco.",
+            input_tokens: 124,
+            output_tokens: 19
+          )
+        ]
+      else
+        [
+          openai_chat_completions_tool_call_sse(
+            call_id: "call_weather_1",
+            name: "weather_test",
+            arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}',
+            prompt_tokens: 74,
+            completion_tokens: 23
+          ),
+          openai_chat_completions_text_sse(
+            text: "It is 72 degrees and sunny in San Francisco.",
+            prompt_tokens: 124,
+            completion_tokens: 19
+          )
+        ]
+      end
+
+      calls = 0
+      stub_request(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}).to_return do
+        calls += 1
+        {status: 200, headers: {"Content-Type" => "text/event-stream"}, body: replies.fetch(calls - 1)}
+      end
+
+      chunks = []
+      response = chat.ask("What's the weather like in San Francisco?") { |chunk| chunks << chunk }
+
+      assert_equal "It is 72 degrees and sunny in San Francisco.", response.content
+      refute_empty chunks
+
+      spans = rig.drain
+      chat_spans = spans.select { |s| s.name == "ruby_llm.chat" }.sort_by(&:start_timestamp)
+      tool_span = spans.find { |s| s.name == "ruby_llm.tool.weather_test" }
+
+      assert_equal 2, chat_spans.length
+      refute_nil tool_span
+
+      ask_span, answer_span = chat_spans
+      assert_equal true, JSON.parse(ask_span.attributes.fetch("braintrust.metadata"))["stream"]
+
+      ask_output = JSON.parse(ask_span.attributes.fetch("braintrust.output_json"))
+      assert_equal 1, ask_output.length
+      assert_equal 0, ask_output.dig(0, "index")
+      assert_equal "assistant", ask_output.dig(0, "message", "role")
+      assert_nil ask_output.dig(0, "message", "content")
+      assert_equal "tool_calls", ask_output.dig(0, "finish_reason")
+
+      tool_calls = ask_output.dig(0, "message", "tool_calls")
+      assert_equal 1, tool_calls.length
+      assert_equal tool_span.attributes.fetch("tool.call_id"), tool_calls.dig(0, "id")
+      assert_equal "function", tool_calls.dig(0, "type")
+      assert_equal "weather_test", tool_calls.dig(0, "function", "name")
+      assert_equal({"location" => "San Francisco, CA", "unit" => "fahrenheit"},
+        JSON.parse(tool_calls.dig(0, "function", "arguments")))
+
+      ask_metrics = JSON.parse(ask_span.attributes.fetch("braintrust.metrics"))
+      assert_equal 74, ask_metrics["prompt_tokens"]
+      assert_equal 23, ask_metrics["completion_tokens"]
+      assert ask_metrics["time_to_first_token"] >= 0
+
+      answer_output = JSON.parse(answer_span.attributes.fetch("braintrust.output_json"))
+      assert_equal [{
+        "index" => 0,
+        "message" => {
+          "role" => "assistant",
+          "content" => "It is 72 degrees and sunny in San Francisco."
+        },
+        "finish_reason" => "stop"
+      }], answer_output
+    end
+  end
+
+  def test_streaming_tool_calling_preserves_preamble_text_and_multiple_calls
+    skip "RubyLLM 2.x Responses API streaming" if ruby_llm_major < 2
+
+    with_weather_test_tool do |tool_class|
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini").with_tools(tool_class)
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+      first_stream = sse_body([
+        {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Checking both cities."},
+        {type: "response.output_text.done", output_index: 0, content_index: 0, text: "Checking both cities."},
+        {type: "response.output_item.added", output_index: 1, item: {type: "function_call", call_id: "call_sf", name: "weather_test"}},
+        {type: "response.function_call_arguments.delta", output_index: 1, delta: '{"location":"San Francisco, CA","unit":"fahrenheit"}'},
+        {type: "response.output_item.added", output_index: 2, item: {type: "function_call", call_id: "call_syd", name: "weather_test"}},
+        {type: "response.function_call_arguments.delta", output_index: 2, delta: '{"location":"Sydney, AU","unit":"celsius"}'},
+        {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens: 80, output_tokens: 40}}}
+      ])
+      second_stream = openai_responses_text_sse(
+        text: "Both are sunny.",
+        input_tokens: 160,
+        output_tokens: 10
+      )
+
+      calls = 0
+      stub_request(:post, "https://api.openai.com/v1/responses").to_return do
+        calls += 1
+        {status: 200, headers: {"Content-Type" => "text/event-stream"}, body: [first_stream, second_stream].fetch(calls - 1)}
+      end
+
+      chat.ask("Weather in SF and Sydney?") { |_chunk| nil }
+
+      spans = rig.drain
+      ask_span = spans.select { |s| s.name == "ruby_llm.chat" }.min_by(&:start_timestamp)
+      tool_spans = spans.select { |s| s.name == "ruby_llm.tool.weather_test" }.sort_by(&:start_timestamp)
+
+      assert_equal 2, tool_spans.length
+      ask_output = JSON.parse(ask_span.attributes.fetch("braintrust.output_json"))
+      assert_equal "Checking both cities.", ask_output.dig(0, "message", "content")
+      assert_equal "tool_calls", ask_output.dig(0, "finish_reason")
+      assert_equal tool_spans.map { |s| s.attributes.fetch("tool.call_id") },
+        ask_output.dig(0, "message", "tool_calls").map { |tc| tc["id"] }
+      assert_equal ["weather_test", "weather_test"],
+        ask_output.dig(0, "message", "tool_calls").map { |tc| tc.dig("function", "name") }
     end
   end
 
@@ -768,5 +1038,42 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
     params = result["function"]["parameters"]
     refute params.key?("strict"), "strict should be removed"
     refute params.key?("additionalProperties"), "additionalProperties should be removed"
+  end
+
+  private
+
+  def sse_body(events)
+    events.map { |event| "data: #{JSON.generate(event)}\n\n" }.join + "data: [DONE]\n\n"
+  end
+
+  def openai_responses_tool_call_sse(call_id:, name:, arguments:, input_tokens:, output_tokens:)
+    sse_body([
+      {type: "response.output_item.added", output_index: 0, item: {type: "function_call", call_id: call_id, name: name}},
+      {type: "response.function_call_arguments.delta", output_index: 0, delta: arguments},
+      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens: input_tokens, output_tokens: output_tokens}}}
+    ])
+  end
+
+  def openai_responses_text_sse(text:, input_tokens:, output_tokens:)
+    sse_body([
+      {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text},
+      {type: "response.output_text.done", output_index: 0, content_index: 0, text: text},
+      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens: input_tokens, output_tokens: output_tokens}}}
+    ])
+  end
+
+  def openai_chat_completions_tool_call_sse(call_id:, name:, arguments:, prompt_tokens:, completion_tokens:)
+    sse_body([
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", tool_calls: [{index: 0, id: call_id, type: "function", function: {name: name, arguments: ""}}]}}]},
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments: arguments}}]}}]},
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}], usage: {prompt_tokens: prompt_tokens, completion_tokens: completion_tokens}}
+    ])
+  end
+
+  def openai_chat_completions_text_sse(text:, prompt_tokens:, completion_tokens:)
+    sse_body([
+      {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", content: text}}]},
+      {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "stop"}], usage: {prompt_tokens: prompt_tokens, completion_tokens: completion_tokens}}
+    ])
   end
 end
