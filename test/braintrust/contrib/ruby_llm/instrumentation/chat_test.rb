@@ -105,6 +105,7 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
     metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
     assert_equal 20, metrics["prompt_tokens"]
     assert_equal 5, metrics["completion_tokens"]
+    refute metrics.key?("time_to_first_token")
   end
 
   def test_streaming_omits_output_and_metrics_when_chunks_empty_and_result_nil
@@ -123,9 +124,13 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
     prior_partial = Struct.new(:role, :content, :tool_calls).new(:assistant, "Partial", {})
     raw_call = Struct.new(:id, :name, :arguments).new("raw_id", "weather_test", {"location" => "SF"})
     reassigned_call = Struct.new(:id, :name, :arguments).new("reassigned_id", "weather_test", {"location" => "SF"})
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"raw_id" => raw_call}, {})
-    replaced = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"reassigned_id" => reassigned_call}, {})
-    chunk = Struct.new(:content).new(nil)
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(
+      :assistant, "Partial resumed", {"raw_id" => raw_call}, {input_tokens: 10, output_tokens: 5}
+    )
+    replaced = Struct.new(:role, :content, :tool_calls, :to_h).new(
+      :assistant, "Partial resumed", {"reassigned_id" => reassigned_call}, {input_tokens: 30, output_tokens: 12}
+    )
+    chunk = Struct.new(:content).new(" resumed")
     chat = build_fake_streaming_chat(
       messages: [prior_partial],
       chunks: [chunk],
@@ -137,8 +142,23 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
     chat.generate { |_c| nil }
 
     span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal "reassigned_id", output.dig(0, "message", "tool_calls", 0, "id")
+    expected = [{
+      "index" => 0,
+      "message" => {
+        "role" => "assistant",
+        "content" => "Partial resumed",
+        "tool_calls" => [{
+          "id" => "reassigned_id",
+          "type" => "function",
+          "function" => {"name" => "weather_test", "arguments" => '{"location":"SF"}'}
+        }]
+      },
+      "finish_reason" => "tool_calls"
+    }]
+    assert_equal expected, JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
+    assert_equal 30, metrics["prompt_tokens"]
+    assert_equal 12, metrics["completion_tokens"]
   end
 
   def test_streaming_ignores_stale_last_message_when_messages_not_mutated
@@ -159,28 +179,175 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
     chat.generate { |_c| nil }
 
     span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    expected = [{
+      "index" => 0,
+      "message" => {
+        "role" => "assistant",
+        "content" => nil,
+        "tool_calls" => [{
+          "id" => "new_id",
+          "type" => "function",
+          "function" => {"name" => "weather_test", "arguments" => '{"location":"SF"}'}
+        }]
+      },
+      "finish_reason" => "tool_calls"
+    }]
+    assert_equal expected, JSON.parse(span.attributes.fetch("braintrust.output_json"))
+  end
+
+  def test_streaming_tracks_new_tool_call_message_when_history_is_trimmed
+    rig = setup_otel_test_rig
+    old_user = Struct.new(:role, :content).new(:user, "Old")
+    recent_user = Struct.new(:role, :content).new(:user, "Recent")
+    call = Struct.new(:id, :name, :arguments).new("trimmed_call_id", "weather_test", {"location" => "SF"})
+    appended = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"trimmed_call_id" => call}, {})
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, "Final", {}, {})
+    chat = build_fake_streaming_chat(
+      messages: [old_user, recent_user],
+      chunks: [Struct.new(:content).new(nil)],
+      result: result,
+      append: appended,
+      trim_first: true,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
     output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal "new_id", output.dig(0, "message", "tool_calls", 0, "id")
-    assert_equal "weather_test", output.dig(0, "message", "tool_calls", 0, "function", "name")
+    assert_equal "trimmed_call_id", output.dig(0, "message", "tool_calls", 0, "id")
+    assert_nil output.dig(0, "message", "content")
+  end
+
+  def test_streaming_prefers_result_content_over_raw_chunks
+    rig = setup_otel_test_rig
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, "Full answer", {}, {})
+    chunks = [Struct.new(:content).new("Half an ans"), Struct.new(:content).new("Full answer")]
+    chat = build_fake_streaming_chat(
+      messages: [],
+      chunks: chunks,
+      result: result,
+      append: result,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    assert_equal "Full answer", output.dig(0, "message", "content")
+  end
+
+  def test_streaming_normalizes_finish_reason
+    rig = setup_otel_test_rig
+    result = Struct.new(:role, :content, :tool_calls, :finish_reason, :to_h).new(
+      :assistant, "Truncated reply", {}, :max_tokens, {}
+    )
+    chat = build_fake_streaming_chat(
+      messages: [],
+      chunks: [Struct.new(:content).new("Truncated reply")],
+      result: result,
+      append: result,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    assert_equal "length", output.dig(0, "finish_reason")
+  end
+
+  def test_streaming_handles_unserializable_tool_call_arguments_without_raising
+    rig = setup_otel_test_rig
+    call = Struct.new(:id, :name, :arguments).new("call_inf", "weather_test", {"location" => Float::INFINITY})
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"call_inf" => call}, {})
+    chat = build_fake_streaming_chat(
+      messages: [],
+      chunks: [Struct.new(:content).new(nil)],
+      result: result,
+      append: result,
+      tracer_provider: rig.tracer_provider
+    )
+
+    returned = chat.generate { |_c| nil }
+
+    assert_same result, returned
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    refute_equal OpenTelemetry::Trace::Status::ERROR, span.status.code
+    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    assert_equal "call_inf", output.dig(0, "message", "tool_calls", 0, "id")
+    assert_includes output.dig(0, "message", "tool_calls", 0, "function", "arguments"), "Infinity"
+  end
+
+  def test_streaming_preserves_malformed_tool_call_arguments
+    rig = setup_otel_test_rig
+    malformed_call = Class.new do
+      def id = "call_bad"
+      def name = "weather_test"
+      def arguments = {}
+      def malformed_arguments? = true
+      def malformed_arguments = '{"location":'
+    end.new
+    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"call_bad" => malformed_call}, {})
+    chat = build_fake_streaming_chat(
+      messages: [],
+      chunks: [Struct.new(:content).new(nil)],
+      result: result,
+      append: result,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
+    assert_equal '{"location":', output.dig(0, "message", "tool_calls", 0, "function", "arguments")
+  end
+
+  def test_streaming_does_not_leak_follow_up_metrics_when_tool_round_omits_usage
+    rig = setup_otel_test_rig
+    call = Struct.new(:id, :name, :arguments).new("call_1", "weather_test", {"location" => "SF"})
+    tool_round_msg = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"call_1" => call}, {})
+    final_answer = Struct.new(:role, :content, :tool_calls, :to_h).new(
+      :assistant, "Sunny", {}, {input_tokens: 124, output_tokens: 19}
+    )
+    chat = build_fake_streaming_chat(
+      messages: [],
+      chunks: [Struct.new(:content).new(nil)],
+      result: final_answer,
+      append: tool_round_msg,
+      tracer_provider: rig.tracer_provider
+    )
+
+    chat.generate { |_c| nil }
+
+    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
+    metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
+    refute metrics.key?("prompt_tokens")
+    refute metrics.key?("completion_tokens")
+    refute metrics.key?("tokens")
   end
 
   private
 
-  def build_fake_streaming_chat(messages:, chunks:, result:, tracer_provider:, append: nil, replace_last: nil)
+  def build_fake_streaming_chat(messages:, chunks:, result:, tracer_provider:, append: nil, replace_last: nil, trim_first: false)
     klass = Class.new do
       attr_reader :messages, :model
 
-      def initialize(messages:, chunks:, result:, append:, replace_last:)
+      def initialize(messages:, chunks:, result:, append:, replace_last:, trim_first:)
         @messages = messages
         @chunks = chunks
         @result = result
         @append = append
         @replace_last = replace_last
+        @trim_first = trim_first
         @model = Struct.new(:id).new("gpt-4o-mini")
       end
 
       def generate(&block)
         @chunks.each { |c| block&.call(c) }
+        @messages.shift if @trim_first
         if @replace_last
           @messages[-1] = @replace_last
         elsif @append
@@ -192,7 +359,14 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
       include Braintrust::Contrib::RubyLLM::Instrumentation::Chat
     end
 
-    instance = klass.new(messages: messages, chunks: chunks, result: result, append: append, replace_last: replace_last)
+    instance = klass.new(
+      messages: messages,
+      chunks: chunks,
+      result: result,
+      append: append,
+      replace_last: replace_last,
+      trim_first: trim_first
+    )
     Braintrust::Contrib::Context.set!(instance, tracer_provider: tracer_provider)
     instance
   end
@@ -412,7 +586,7 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert_equal 1, output.length
       assert_equal 0, output.dig(0, "index")
       assert_equal "assistant", output.dig(0, "message", "role")
-      assert output.dig(0, "message", "content").length > 0
+      assert_equal chunks.map(&:content).join, output.dig(0, "message", "content")
       assert_equal "stop", output.dig(0, "finish_reason")
 
       # Verify metadata has stream flag
@@ -437,8 +611,6 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
   end
 
   def test_streaming_tool_calling_records_tool_calls_in_output
-    skip "Tool calling test requires ruby_llm >= 1.9" unless self.class.supports_tool_calling?
-
     with_weather_test_tool do |tool_class|
       rig = setup_otel_test_rig
       configure_ruby_llm_for_vcr
@@ -492,13 +664,15 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
 
       spans = rig.drain
       chat_spans = spans.select { |s| s.name == "ruby_llm.chat" }.sort_by(&:start_timestamp)
-      tool_span = spans.find { |s| s.name == "ruby_llm.tool.weather_test" }
+      tool_spans = spans.select { |s| s.name == "ruby_llm.tool.weather_test" }
 
       assert_equal 2, chat_spans.length
-      refute_nil tool_span
+      assert_equal 1, tool_spans.length
 
       ask_span, answer_span = chat_spans
+      tool_span = tool_spans.first
       assert_equal true, JSON.parse(ask_span.attributes.fetch("braintrust.metadata"))["stream"]
+      assert_equal true, JSON.parse(answer_span.attributes.fetch("braintrust.metadata"))["stream"]
 
       ask_output = JSON.parse(ask_span.attributes.fetch("braintrust.output_json"))
       assert_equal 1, ask_output.length
@@ -518,6 +692,7 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       ask_metrics = JSON.parse(ask_span.attributes.fetch("braintrust.metrics"))
       assert_equal 74, ask_metrics["prompt_tokens"]
       assert_equal 23, ask_metrics["completion_tokens"]
+      assert_equal 97, ask_metrics["tokens"]
       assert ask_metrics["time_to_first_token"] >= 0
 
       answer_output = JSON.parse(answer_span.attributes.fetch("braintrust.output_json"))
@@ -529,11 +704,61 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
         },
         "finish_reason" => "stop"
       }], answer_output
+
+      answer_metrics = JSON.parse(answer_span.attributes.fetch("braintrust.metrics"))
+      assert_equal 124, answer_metrics["prompt_tokens"]
+      assert_equal 19, answer_metrics["completion_tokens"]
+      assert_equal 143, answer_metrics["tokens"]
+      assert answer_metrics["time_to_first_token"] >= 0
+    end
+  end
+
+  def test_ruby_llm_1_streaming_tool_round_without_usage_does_not_copy_answer_tokens
+    skip "Requires RubyLLM 1.x recursive streaming" unless ruby_llm_major == 1
+
+    with_weather_test_tool do |tool_class|
+      rig = setup_otel_test_rig
+      configure_ruby_llm_for_vcr
+
+      chat = RubyLLM.chat(model: "gpt-4o-mini").with_tools(tool_class)
+      Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+      first_stream = sse_body([
+        {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", tool_calls: [{index: 0, id: "call_no_usage", type: "function", function: {name: "weather_test", arguments: ""}}]}}]},
+        {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}'}}]}}]},
+        {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}]}
+      ])
+      second_stream = openai_chat_completions_text_sse(
+        text: "It is sunny.",
+        prompt_tokens: 124,
+        completion_tokens: 19
+      )
+
+      calls = 0
+      stub_request(:post, "https://api.openai.com/v1/chat/completions").to_return do
+        calls += 1
+        {status: 200, headers: {"Content-Type" => "text/event-stream"}, body: [first_stream, second_stream].fetch(calls - 1)}
+      end
+
+      chat.ask("Weather in SF?") { |_chunk| nil }
+
+      chat_spans = rig.drain.select { |s| s.name == "ruby_llm.chat" }.sort_by(&:start_timestamp)
+      assert_equal 2, chat_spans.length
+      ask_span, answer_span = chat_spans
+
+      ask_metrics = JSON.parse(ask_span.attributes.fetch("braintrust.metrics"))
+      refute ask_metrics.key?("prompt_tokens")
+      refute ask_metrics.key?("completion_tokens")
+      refute ask_metrics.key?("tokens")
+
+      answer_metrics = JSON.parse(answer_span.attributes.fetch("braintrust.metrics"))
+      assert_equal 124, answer_metrics["prompt_tokens"]
+      assert_equal 19, answer_metrics["completion_tokens"]
     end
   end
 
   def test_streaming_tool_calling_preserves_preamble_text_and_multiple_calls
-    skip "RubyLLM 2.x Responses API streaming" if ruby_llm_major < 2
+    skip "Requires RubyLLM 2.x Responses API streaming" if ruby_llm_major < 2
 
     with_weather_test_tool do |tool_class|
       rig = setup_otel_test_rig
@@ -573,10 +798,21 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       ask_output = JSON.parse(ask_span.attributes.fetch("braintrust.output_json"))
       assert_equal "Checking both cities.", ask_output.dig(0, "message", "content")
       assert_equal "tool_calls", ask_output.dig(0, "finish_reason")
+
+      recorded_calls = ask_output.dig(0, "message", "tool_calls")
       assert_equal tool_spans.map { |s| s.attributes.fetch("tool.call_id") },
-        ask_output.dig(0, "message", "tool_calls").map { |tc| tc["id"] }
+        recorded_calls.map { |tc| tc["id"] }
       assert_equal ["weather_test", "weather_test"],
-        ask_output.dig(0, "message", "tool_calls").map { |tc| tc.dig("function", "name") }
+        recorded_calls.map { |tc| tc.dig("function", "name") }
+      assert_equal [
+        {"location" => "San Francisco, CA", "unit" => "fahrenheit"},
+        {"location" => "Sydney, AU", "unit" => "celsius"}
+      ], recorded_calls.map { |tc| JSON.parse(tc.dig("function", "arguments")) }
+
+      ask_metrics = JSON.parse(ask_span.attributes.fetch("braintrust.metrics"))
+      assert_equal 80, ask_metrics["prompt_tokens"]
+      assert_equal 40, ask_metrics["completion_tokens"]
+      assert_equal 120, ask_metrics["tokens"]
     end
   end
 
