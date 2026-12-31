@@ -287,11 +287,11 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       # Verify output was aggregated in OpenAI choice format
       assert span.attributes.key?("braintrust.output_json")
       output = JSON.parse(span.attributes["braintrust.output_json"])
-      assert_equal 1, output.length
-      assert_equal 0, output.dig(0, "index")
-      assert_equal "assistant", output.dig(0, "message", "role")
-      assert_equal chunks.map(&:content).join, output.dig(0, "message", "content")
-      assert_equal "stop", output.dig(0, "finish_reason")
+      assert_equal [{
+        "index" => 0,
+        "message" => {"role" => "assistant", "content" => chunks.map(&:content).join},
+        "finish_reason" => "stop"
+      }], output
 
       # Verify metadata has stream flag
       assert span.attributes.key?("braintrust.metadata")
@@ -328,13 +328,11 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
             call_id: "call_weather_1",
             name: "weather_test",
             arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}',
-            input_tokens: 74,
-            output_tokens: 23
+            usage: {input_tokens: 74, output_tokens: 23}
           ),
           openai_responses_text_sse(
             text: "It is 72 degrees and sunny in San Francisco.",
-            input_tokens: 124,
-            output_tokens: 19
+            usage: {input_tokens: 124, output_tokens: 19}
           )
         ]
       else
@@ -343,22 +341,16 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
             call_id: "call_weather_1",
             name: "weather_test",
             arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}',
-            prompt_tokens: 74,
-            completion_tokens: 23
+            usage: {prompt_tokens: 74, completion_tokens: 23}
           ),
           openai_chat_completions_text_sse(
             text: "It is 72 degrees and sunny in San Francisco.",
-            prompt_tokens: 124,
-            completion_tokens: 19
+            usage: {prompt_tokens: 124, completion_tokens: 19}
           )
         ]
       end
 
-      calls = 0
-      stub_request(:post, %r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}).to_return do
-        calls += 1
-        {status: 200, headers: {"Content-Type" => "text/event-stream"}, body: replies.fetch(calls - 1)}
-      end
+      stub_sse_requests(%r{\Ahttps://api\.openai\.com/v1/(chat/completions|responses)\z}, *replies)
 
       chunks = []
       response = chat.ask("What's the weather like in San Francisco?") { |chunk| chunks << chunk }
@@ -379,19 +371,21 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert_equal true, JSON.parse(answer_span.attributes.fetch("braintrust.metadata"))["stream"]
 
       ask_output = JSON.parse(ask_span.attributes.fetch("braintrust.output_json"))
-      assert_equal 1, ask_output.length
-      assert_equal 0, ask_output.dig(0, "index")
-      assert_equal "assistant", ask_output.dig(0, "message", "role")
-      assert_nil ask_output.dig(0, "message", "content")
-      assert_equal "tool_calls", ask_output.dig(0, "finish_reason")
-
-      tool_calls = ask_output.dig(0, "message", "tool_calls")
-      assert_equal 1, tool_calls.length
-      assert_equal tool_span.attributes.fetch("tool.call_id"), tool_calls.dig(0, "id")
-      assert_equal "function", tool_calls.dig(0, "type")
-      assert_equal "weather_test", tool_calls.dig(0, "function", "name")
-      assert_equal({"location" => "San Francisco, CA", "unit" => "fahrenheit"},
-        JSON.parse(tool_calls.dig(0, "function", "arguments")))
+      recorded_args = ask_output.dig(0, "message", "tool_calls", 0, "function", "arguments")
+      assert_equal({"location" => "San Francisco, CA", "unit" => "fahrenheit"}, JSON.parse(recorded_args))
+      assert_equal [{
+        "index" => 0,
+        "message" => {
+          "role" => "assistant",
+          "content" => nil,
+          "tool_calls" => [{
+            "id" => tool_span.attributes.fetch("tool.call_id"),
+            "type" => "function",
+            "function" => {"name" => "weather_test", "arguments" => recorded_args}
+          }]
+        },
+        "finish_reason" => "tool_calls"
+      }], ask_output
 
       ask_metrics = JSON.parse(ask_span.attributes.fetch("braintrust.metrics"))
       assert_equal 74, ask_metrics["prompt_tokens"]
@@ -399,15 +393,11 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert_equal 97, ask_metrics["tokens"]
       assert ask_metrics["time_to_first_token"] >= 0
 
-      answer_output = JSON.parse(answer_span.attributes.fetch("braintrust.output_json"))
       assert_equal [{
         "index" => 0,
-        "message" => {
-          "role" => "assistant",
-          "content" => "It is 72 degrees and sunny in San Francisco."
-        },
+        "message" => {"role" => "assistant", "content" => "It is 72 degrees and sunny in San Francisco."},
         "finish_reason" => "stop"
-      }], answer_output
+      }], JSON.parse(answer_span.attributes.fetch("braintrust.output_json"))
 
       answer_metrics = JSON.parse(answer_span.attributes.fetch("braintrust.metrics"))
       assert_equal 124, answer_metrics["prompt_tokens"]
@@ -427,22 +417,18 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       chat = RubyLLM.chat(model: "gpt-4o-mini").with_tools(tool_class)
       Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
 
-      first_stream = sse_body([
-        {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", tool_calls: [{index: 0, id: "call_no_usage", type: "function", function: {name: "weather_test", arguments: ""}}]}}]},
-        {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}'}}]}}]},
-        {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}]}
-      ])
-      second_stream = openai_chat_completions_text_sse(
-        text: "It is sunny.",
-        prompt_tokens: 124,
-        completion_tokens: 19
+      stub_sse_requests(
+        "https://api.openai.com/v1/chat/completions",
+        openai_chat_completions_tool_call_sse(
+          call_id: "call_no_usage",
+          name: "weather_test",
+          arguments: '{"location":"San Francisco, CA","unit":"fahrenheit"}'
+        ),
+        openai_chat_completions_text_sse(
+          text: "It is sunny.",
+          usage: {prompt_tokens: 124, completion_tokens: 19}
+        )
       )
-
-      calls = 0
-      stub_request(:post, "https://api.openai.com/v1/chat/completions").to_return do
-        calls += 1
-        {status: 200, headers: {"Content-Type" => "text/event-stream"}, body: [first_stream, second_stream].fetch(calls - 1)}
-      end
 
       chat.ask("Weather in SF?") { |_chunk| nil }
 
@@ -478,19 +464,14 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
         {type: "response.function_call_arguments.delta", output_index: 1, delta: '{"location":"San Francisco, CA","unit":"fahrenheit"}'},
         {type: "response.output_item.added", output_index: 2, item: {type: "function_call", call_id: "call_syd", name: "weather_test"}},
         {type: "response.function_call_arguments.delta", output_index: 2, delta: '{"location":"Sydney, AU","unit":"celsius"}'},
-        {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens: 80, output_tokens: 40}}}
+        {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", status: "completed", usage: {input_tokens: 80, output_tokens: 40}}}
       ])
       second_stream = openai_responses_text_sse(
         text: "Both are sunny.",
-        input_tokens: 160,
-        output_tokens: 10
+        usage: {input_tokens: 160, output_tokens: 10}
       )
 
-      calls = 0
-      stub_request(:post, "https://api.openai.com/v1/responses").to_return do
-        calls += 1
-        {status: 200, headers: {"Content-Type" => "text/event-stream"}, body: [first_stream, second_stream].fetch(calls - 1)}
-      end
+      stub_sse_requests("https://api.openai.com/v1/responses", first_stream, second_stream)
 
       chat.ask("Weather in SF and Sydney?") { |_chunk| nil }
 
@@ -529,17 +510,18 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
     chat = RubyLLM.chat(model: "gpt-4o-mini")
     Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
 
-    stream = sse_body([
-      {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Truncated"},
-      {type: "response.incomplete", response: {
-        model: "gpt-4o-mini-2024-07-18",
-        status: "incomplete",
-        incomplete_details: {reason: "max_output_tokens"},
-        usage: {input_tokens: 10, output_tokens: 5}
-      }}
-    ])
-    stub_request(:post, "https://api.openai.com/v1/responses")
-      .to_return(status: 200, headers: {"Content-Type" => "text/event-stream"}, body: stream)
+    stub_sse_requests(
+      "https://api.openai.com/v1/responses",
+      sse_body([
+        {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Truncated"},
+        {type: "response.incomplete", response: {
+          model: "gpt-4o-mini-2024-07-18",
+          status: "incomplete",
+          incomplete_details: {reason: "max_output_tokens"},
+          usage: {input_tokens: 10, output_tokens: 5}
+        }}
+      ])
+    )
 
     chat.ask("Write a novel") { |_chunk| nil }
 
@@ -1010,38 +992,43 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
 
   private
 
+  def stub_sse_requests(url, *streams)
+    responses = streams.map { |body| {headers: {"Content-Type" => "text/event-stream"}, body:} }
+    stub_request(:post, url).to_return(*responses)
+  end
+
   def sse_body(events)
     events.map { |event| "data: #{JSON.generate(event)}\n\n" }.join + "data: [DONE]\n\n"
   end
 
-  def openai_responses_tool_call_sse(call_id:, name:, arguments:, input_tokens:, output_tokens:)
+  def openai_responses_tool_call_sse(call_id:, name:, arguments:, usage:)
     sse_body([
       {type: "response.output_item.added", output_index: 0, item: {type: "function_call", call_id:, name:}},
       {type: "response.function_call_arguments.delta", output_index: 0, delta: arguments},
-      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens:, output_tokens:}}}
+      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", status: "completed", usage:}}
     ])
   end
 
-  def openai_responses_text_sse(text:, input_tokens:, output_tokens:)
+  def openai_responses_text_sse(text:, usage:)
     sse_body([
       {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text},
       {type: "response.output_text.done", output_index: 0, content_index: 0, text:},
-      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens:, output_tokens:}}}
+      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", status: "completed", usage:}}
     ])
   end
 
-  def openai_chat_completions_tool_call_sse(call_id:, name:, arguments:, prompt_tokens:, completion_tokens:)
+  def openai_chat_completions_tool_call_sse(call_id:, name:, arguments:, usage: nil)
     sse_body([
       {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", tool_calls: [{index: 0, id: call_id, type: "function", function: {name:, arguments: ""}}]}}]},
       {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments:}}]}}]},
-      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}], usage: {prompt_tokens:, completion_tokens:}}
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}], usage:}.compact
     ])
   end
 
-  def openai_chat_completions_text_sse(text:, prompt_tokens:, completion_tokens:)
+  def openai_chat_completions_text_sse(text:, usage:)
     sse_body([
       {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", content: text}}]},
-      {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "stop"}], usage: {prompt_tokens:, completion_tokens:}}
+      {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "stop"}], usage:}
     ])
   end
 end

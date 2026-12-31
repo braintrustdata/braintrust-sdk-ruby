@@ -132,7 +132,7 @@ module Braintrust
               Support::OTel.set_json_attr(span, "braintrust.input_json", input_messages) if input_messages.any?
               Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
-              messages_before_count = respond_to?(:messages) ? (messages&.length || 0) : 0
+              messages_before_count = messages&.length || 0
 
               # Wrapper block that RubyLLM calls once per chunk.
               # Aggregates chunks for span recording and forwards to user's block.
@@ -454,17 +454,12 @@ module Braintrust
             def capture_streaming_output(span, aggregated_chunks, result, messages_before_count:, time_to_first_token:)
               return if aggregated_chunks.empty? && result.nil?
 
-              tool_call_msg = find_streamed_tool_call_message(result, messages_before_count)
+              tool_call_msg = find_tool_call_message(result, messages_before_count)
               output_msg = tool_call_msg || result
               content = extract_message_content(output_msg)
-              if content.nil? && (tool_call_msg.nil? || tool_call_msg.equal?(result))
-                content = extract_chunks_content(aggregated_chunks)
-              end
+              content ||= extract_chunks_content(aggregated_chunks) if output_msg.equal?(result)
 
-              message = {
-                "role" => "assistant",
-                "content" => content
-              }
+              message = {"role" => "assistant", "content" => content}
               message["tool_calls"] = format_tool_calls(tool_call_msg.tool_calls) if tool_call_msg
 
               output = [{
@@ -481,38 +476,30 @@ module Braintrust
               Support::OTel.set_json_attr(span, "braintrust.metrics", metrics) unless metrics.empty?
             end
 
-            def find_streamed_tool_call_message(result, messages_before_count)
-              if respond_to?(:messages) && messages
-                added = messages[messages_before_count..]&.find { |m| assistant_tool_calls?(m) }
-                return added if added
-              end
-
-              result if assistant_tool_calls?(result)
-            end
-
-            def assistant_tool_calls?(msg)
-              msg&.role.to_s == "assistant" && msg.respond_to?(:tool_calls) && msg.tool_calls&.any?
+            def find_tool_call_message(result, messages_before_count)
+              added = (respond_to?(:messages) && messages) ? messages[messages_before_count..] : nil
+              [*added, result].find { |m| m&.role.to_s == "assistant" && m.respond_to?(:tool_calls) && m.tool_calls&.any? }
             end
 
             def normalize_finish_reason(msg, has_tool_calls)
-              reason = msg.finish_reason if msg.respond_to?(:finish_reason)
-              case reason&.to_s
-              when nil, "" then has_tool_calls ? "tool_calls" : "stop"
+              reason = msg.finish_reason.to_s if msg.respond_to?(:finish_reason)
+              case reason
+              when nil, "", "stop" then has_tool_calls ? "tool_calls" : "stop"
               when "max_tokens" then "length"
-              else reason.to_s
+              else reason
               end
             end
 
             def extract_chunks_content(aggregated_chunks)
-              aggregated_content = aggregated_chunks.map { |c| content_text(c.respond_to?(:content) ? c.content : c.to_s) }.join
-              aggregated_content.empty? ? nil : aggregated_content
+              text = aggregated_chunks.map { |c| content_text(c.respond_to?(:content) ? c.content : c.to_s) }.join
+              text unless text.empty?
             end
 
             def extract_message_content(msg)
-              return nil unless msg.respond_to?(:content) && msg.content
+              content = content_text(msg.content) if msg.respond_to?(:content)
+              return if content.nil? || (content.respond_to?(:empty?) && content.empty?)
 
-              content = content_text(msg.content)
-              (content.nil? || (content.respond_to?(:empty?) && content.empty?)) ? nil : content
+              content
             end
 
             # Capture non-streaming output and metrics
