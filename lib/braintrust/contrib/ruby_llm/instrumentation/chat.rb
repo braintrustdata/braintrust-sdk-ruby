@@ -457,7 +457,7 @@ module Braintrust
               tool_call_msg = find_tool_call_message(result, messages_before_count)
               output_msg = tool_call_msg || result
               content = extract_message_content(output_msg)
-              content ||= extract_chunks_content(aggregated_chunks) if output_msg.equal?(result)
+              content ||= extract_chunks_content(aggregated_chunks) if tool_call_msg.nil?
 
               message = {"role" => "assistant", "content" => content}
               message["tool_calls"] = format_tool_calls(tool_call_msg.tool_calls) if tool_call_msg
@@ -478,7 +478,9 @@ module Braintrust
 
             def find_tool_call_message(result, messages_before_count)
               added = (respond_to?(:messages) && messages) ? messages[messages_before_count..] : nil
-              [*added, result].find { |m| m&.role.to_s == "assistant" && m.respond_to?(:tool_calls) && m.tool_calls&.any? }
+              [*added, result].find do |m|
+                m.respond_to?(:role) && m.role.to_s == "assistant" && m.respond_to?(:tool_calls) && m.tool_calls&.any?
+              end
             end
 
             def normalize_finish_reason(msg, has_tool_calls)
