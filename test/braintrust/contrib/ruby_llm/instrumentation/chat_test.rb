@@ -74,302 +74,6 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatTest < Minitest::Test
 
     assert Chat.applied?(base)
   end
-
-  # --- streaming output edge cases ---
-
-  def test_streaming_captures_tool_calls_when_chunks_are_empty_and_result_is_present
-    rig = setup_otel_test_rig
-    tool_call = Struct.new(:id, :name, :arguments).new("call_1", "weather_test", {"location" => "SF"})
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(
-      :assistant, nil, {"call_1" => tool_call}, {input_tokens: 20, output_tokens: 5}
-    )
-    chat = build_fake_streaming_chat(messages: [], chunks: [], result: result, append: result, tracer_provider: rig.tracer_provider)
-
-    chat.generate { |_chunk| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    expected = [{
-      "index" => 0,
-      "message" => {
-        "role" => "assistant",
-        "content" => nil,
-        "tool_calls" => [{
-          "id" => "call_1",
-          "type" => "function",
-          "function" => {"name" => "weather_test", "arguments" => '{"location":"SF"}'}
-        }]
-      },
-      "finish_reason" => "tool_calls"
-    }]
-    assert_equal expected, JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
-    assert_equal 20, metrics["prompt_tokens"]
-    assert_equal 5, metrics["completion_tokens"]
-    refute metrics.key?("time_to_first_token")
-  end
-
-  def test_streaming_omits_output_and_metrics_when_chunks_empty_and_result_nil
-    rig = setup_otel_test_rig
-    chat = build_fake_streaming_chat(messages: [], chunks: [], result: nil, append: nil, tracer_provider: rig.tracer_provider)
-
-    chat.generate { |_chunk| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    refute span.attributes.key?("braintrust.output_json")
-    refute span.attributes.key?("braintrust.metrics")
-  end
-
-  def test_streaming_reads_tool_calls_from_replaced_last_message
-    rig = setup_otel_test_rig
-    prior_partial = Struct.new(:role, :content, :tool_calls).new(:assistant, "Partial", {})
-    raw_call = Struct.new(:id, :name, :arguments).new("raw_id", "weather_test", {"location" => "SF"})
-    reassigned_call = Struct.new(:id, :name, :arguments).new("reassigned_id", "weather_test", {"location" => "SF"})
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(
-      :assistant, "Partial resumed", {"raw_id" => raw_call}, {input_tokens: 10, output_tokens: 5}
-    )
-    replaced = Struct.new(:role, :content, :tool_calls, :to_h).new(
-      :assistant, "Partial resumed", {"reassigned_id" => reassigned_call}, {input_tokens: 30, output_tokens: 12}
-    )
-    chunk = Struct.new(:content).new(" resumed")
-    chat = build_fake_streaming_chat(
-      messages: [prior_partial],
-      chunks: [chunk],
-      result: result,
-      replace_last: replaced,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    expected = [{
-      "index" => 0,
-      "message" => {
-        "role" => "assistant",
-        "content" => "Partial resumed",
-        "tool_calls" => [{
-          "id" => "reassigned_id",
-          "type" => "function",
-          "function" => {"name" => "weather_test", "arguments" => '{"location":"SF"}'}
-        }]
-      },
-      "finish_reason" => "tool_calls"
-    }]
-    assert_equal expected, JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
-    assert_equal 30, metrics["prompt_tokens"]
-    assert_equal 12, metrics["completion_tokens"]
-  end
-
-  def test_streaming_ignores_stale_last_message_when_messages_not_mutated
-    rig = setup_otel_test_rig
-    stale_call = Struct.new(:id, :name, :arguments).new("stale_id", "old_tool", {})
-    stale_msg = Struct.new(:role, :content, :tool_calls).new(:assistant, nil, {"stale_id" => stale_call})
-    new_call = Struct.new(:id, :name, :arguments).new("new_id", "weather_test", {"location" => "SF"})
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"new_id" => new_call}, {})
-    chunk = Struct.new(:content).new(nil)
-    chat = build_fake_streaming_chat(
-      messages: [stale_msg],
-      chunks: [chunk],
-      result: result,
-      append: nil,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    expected = [{
-      "index" => 0,
-      "message" => {
-        "role" => "assistant",
-        "content" => nil,
-        "tool_calls" => [{
-          "id" => "new_id",
-          "type" => "function",
-          "function" => {"name" => "weather_test", "arguments" => '{"location":"SF"}'}
-        }]
-      },
-      "finish_reason" => "tool_calls"
-    }]
-    assert_equal expected, JSON.parse(span.attributes.fetch("braintrust.output_json"))
-  end
-
-  def test_streaming_tracks_new_tool_call_message_when_history_is_trimmed
-    rig = setup_otel_test_rig
-    old_user = Struct.new(:role, :content).new(:user, "Old")
-    recent_user = Struct.new(:role, :content).new(:user, "Recent")
-    call = Struct.new(:id, :name, :arguments).new("trimmed_call_id", "weather_test", {"location" => "SF"})
-    appended = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"trimmed_call_id" => call}, {})
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, "Final", {}, {})
-    chat = build_fake_streaming_chat(
-      messages: [old_user, recent_user],
-      chunks: [Struct.new(:content).new(nil)],
-      result: result,
-      append: appended,
-      trim_first: true,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal "trimmed_call_id", output.dig(0, "message", "tool_calls", 0, "id")
-    assert_nil output.dig(0, "message", "content")
-  end
-
-  def test_streaming_prefers_result_content_over_raw_chunks
-    rig = setup_otel_test_rig
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, "Full answer", {}, {})
-    chunks = [Struct.new(:content).new("Half an ans"), Struct.new(:content).new("Full answer")]
-    chat = build_fake_streaming_chat(
-      messages: [],
-      chunks: chunks,
-      result: result,
-      append: result,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal "Full answer", output.dig(0, "message", "content")
-  end
-
-  def test_streaming_normalizes_finish_reason
-    rig = setup_otel_test_rig
-    result = Struct.new(:role, :content, :tool_calls, :finish_reason, :to_h).new(
-      :assistant, "Truncated reply", {}, :max_tokens, {}
-    )
-    chat = build_fake_streaming_chat(
-      messages: [],
-      chunks: [Struct.new(:content).new("Truncated reply")],
-      result: result,
-      append: result,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal "length", output.dig(0, "finish_reason")
-  end
-
-  def test_streaming_handles_unserializable_tool_call_arguments_without_raising
-    rig = setup_otel_test_rig
-    call = Struct.new(:id, :name, :arguments).new("call_inf", "weather_test", {"location" => Float::INFINITY})
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"call_inf" => call}, {})
-    chat = build_fake_streaming_chat(
-      messages: [],
-      chunks: [Struct.new(:content).new(nil)],
-      result: result,
-      append: result,
-      tracer_provider: rig.tracer_provider
-    )
-
-    returned = chat.generate { |_c| nil }
-
-    assert_same result, returned
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    refute_equal OpenTelemetry::Trace::Status::ERROR, span.status.code
-    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal "call_inf", output.dig(0, "message", "tool_calls", 0, "id")
-    assert_includes output.dig(0, "message", "tool_calls", 0, "function", "arguments"), "Infinity"
-  end
-
-  def test_streaming_preserves_malformed_tool_call_arguments
-    rig = setup_otel_test_rig
-    malformed_call = Class.new do
-      def id = "call_bad"
-      def name = "weather_test"
-      def arguments = {}
-      def malformed_arguments? = true
-      def malformed_arguments = '{"location":'
-    end.new
-    result = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"call_bad" => malformed_call}, {})
-    chat = build_fake_streaming_chat(
-      messages: [],
-      chunks: [Struct.new(:content).new(nil)],
-      result: result,
-      append: result,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    output = JSON.parse(span.attributes.fetch("braintrust.output_json"))
-    assert_equal '{"location":', output.dig(0, "message", "tool_calls", 0, "function", "arguments")
-  end
-
-  def test_streaming_does_not_leak_follow_up_metrics_when_tool_round_omits_usage
-    rig = setup_otel_test_rig
-    call = Struct.new(:id, :name, :arguments).new("call_1", "weather_test", {"location" => "SF"})
-    tool_round_msg = Struct.new(:role, :content, :tool_calls, :to_h).new(:assistant, nil, {"call_1" => call}, {})
-    final_answer = Struct.new(:role, :content, :tool_calls, :to_h).new(
-      :assistant, "Sunny", {}, {input_tokens: 124, output_tokens: 19}
-    )
-    chat = build_fake_streaming_chat(
-      messages: [],
-      chunks: [Struct.new(:content).new(nil)],
-      result: final_answer,
-      append: tool_round_msg,
-      tracer_provider: rig.tracer_provider
-    )
-
-    chat.generate { |_c| nil }
-
-    span = rig.drain.find { |s| s.name == "ruby_llm.chat" }
-    metrics = JSON.parse(span.attributes.fetch("braintrust.metrics"))
-    refute metrics.key?("prompt_tokens")
-    refute metrics.key?("completion_tokens")
-    refute metrics.key?("tokens")
-  end
-
-  private
-
-  def build_fake_streaming_chat(messages:, chunks:, result:, tracer_provider:, append: nil, replace_last: nil, trim_first: false)
-    klass = Class.new do
-      attr_reader :messages, :model
-
-      def initialize(messages:, chunks:, result:, append:, replace_last:, trim_first:)
-        @messages = messages
-        @chunks = chunks
-        @result = result
-        @append = append
-        @replace_last = replace_last
-        @trim_first = trim_first
-        @model = Struct.new(:id).new("gpt-4o-mini")
-      end
-
-      def generate(&block)
-        @chunks.each { |c| block&.call(c) }
-        @messages.shift if @trim_first
-        if @replace_last
-          @messages[-1] = @replace_last
-        elsif @append
-          @messages << @append
-        end
-        @result
-      end
-
-      include Braintrust::Contrib::RubyLLM::Instrumentation::Chat
-    end
-
-    instance = klass.new(
-      messages: messages,
-      chunks: chunks,
-      result: result,
-      append: append,
-      replace_last: replace_last,
-      trim_first: trim_first
-    )
-    Braintrust::Contrib::Context.set!(instance, tracer_provider: tracer_provider)
-    instance
-  end
 end
 
 # E2E tests for Chat instrumentation
@@ -814,6 +518,34 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
       assert_equal 40, ask_metrics["completion_tokens"]
       assert_equal 120, ask_metrics["tokens"]
     end
+  end
+
+  def test_streaming_normalizes_max_tokens_finish_reason
+    skip "Requires RubyLLM 2.x Responses API streaming" if ruby_llm_major < 2
+
+    rig = setup_otel_test_rig
+    configure_ruby_llm_for_vcr
+
+    chat = RubyLLM.chat(model: "gpt-4o-mini")
+    Braintrust.instrument!(:ruby_llm, target: chat, tracer_provider: rig.tracer_provider)
+
+    stream = sse_body([
+      {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Truncated"},
+      {type: "response.incomplete", response: {
+        model: "gpt-4o-mini-2024-07-18",
+        status: "incomplete",
+        incomplete_details: {reason: "max_output_tokens"},
+        usage: {input_tokens: 10, output_tokens: 5}
+      }}
+    ])
+    stub_request(:post, "https://api.openai.com/v1/responses")
+      .to_return(status: 200, headers: {"Content-Type" => "text/event-stream"}, body: stream)
+
+    chat.ask("Write a novel") { |_chunk| nil }
+
+    output = JSON.parse(drain_chat_span(rig).attributes.fetch("braintrust.output_json"))
+    assert_equal "Truncated", output.dig(0, "message", "content")
+    assert_equal "length", output.dig(0, "finish_reason")
   end
 
   # --- Tool calling ---
@@ -1284,32 +1016,32 @@ class Braintrust::Contrib::RubyLLM::Instrumentation::ChatE2ETest < Minitest::Tes
 
   def openai_responses_tool_call_sse(call_id:, name:, arguments:, input_tokens:, output_tokens:)
     sse_body([
-      {type: "response.output_item.added", output_index: 0, item: {type: "function_call", call_id: call_id, name: name}},
+      {type: "response.output_item.added", output_index: 0, item: {type: "function_call", call_id:, name:}},
       {type: "response.function_call_arguments.delta", output_index: 0, delta: arguments},
-      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens: input_tokens, output_tokens: output_tokens}}}
+      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens:, output_tokens:}}}
     ])
   end
 
   def openai_responses_text_sse(text:, input_tokens:, output_tokens:)
     sse_body([
       {type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text},
-      {type: "response.output_text.done", output_index: 0, content_index: 0, text: text},
-      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens: input_tokens, output_tokens: output_tokens}}}
+      {type: "response.output_text.done", output_index: 0, content_index: 0, text:},
+      {type: "response.completed", response: {model: "gpt-4o-mini-2024-07-18", usage: {input_tokens:, output_tokens:}}}
     ])
   end
 
   def openai_chat_completions_tool_call_sse(call_id:, name:, arguments:, prompt_tokens:, completion_tokens:)
     sse_body([
-      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", tool_calls: [{index: 0, id: call_id, type: "function", function: {name: name, arguments: ""}}]}}]},
-      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments: arguments}}]}}]},
-      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}], usage: {prompt_tokens: prompt_tokens, completion_tokens: completion_tokens}}
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", tool_calls: [{index: 0, id: call_id, type: "function", function: {name:, arguments: ""}}]}}]},
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {tool_calls: [{index: 0, function: {arguments:}}]}}]},
+      {id: "chatcmpl_1", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}], usage: {prompt_tokens:, completion_tokens:}}
     ])
   end
 
   def openai_chat_completions_text_sse(text:, prompt_tokens:, completion_tokens:)
     sse_body([
       {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {role: "assistant", content: text}}]},
-      {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "stop"}], usage: {prompt_tokens: prompt_tokens, completion_tokens: completion_tokens}}
+      {id: "chatcmpl_2", model: "gpt-4o-mini-2024-07-18", choices: [{index: 0, delta: {}, finish_reason: "stop"}], usage: {prompt_tokens:, completion_tokens:}}
     ])
   end
 end

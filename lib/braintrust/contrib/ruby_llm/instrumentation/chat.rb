@@ -132,8 +132,7 @@ module Braintrust
               Support::OTel.set_json_attr(span, "braintrust.input_json", input_messages) if input_messages.any?
               Support::OTel.set_json_attr(span, "braintrust.metadata", metadata)
 
-              existing_messages = {}.compare_by_identity
-              messages&.each { |m| existing_messages[m] = true } if respond_to?(:messages)
+              messages_before_count = respond_to?(:messages) ? (messages&.length || 0) : 0
 
               # Wrapper block that RubyLLM calls once per chunk.
               # Aggregates chunks for span recording and forwards to user's block.
@@ -146,13 +145,7 @@ module Braintrust
               begin
                 result = super_caller.call(&wrapper)
 
-                capture_streaming_output(
-                  span,
-                  aggregated_chunks,
-                  result,
-                  existing_messages: existing_messages,
-                  time_to_first_token: time_to_first_token
-                )
+                capture_streaming_output(span, aggregated_chunks, result, messages_before_count:, time_to_first_token:)
                 result
               rescue => e
                 span.record_exception(e)
@@ -443,7 +436,8 @@ module Braintrust
             def format_tool_calls(tool_calls)
               # Both the pre-2.2 Hash and ToolCall::Collection expose values.
               tool_calls.values.map do |tc|
-                args_string = format_tool_call_arguments(tc)
+                args = tc.arguments
+                args_string = args.is_a?(String) ? args : JSON.generate(args)
 
                 {
                   "id" => tc.id,
@@ -456,22 +450,11 @@ module Braintrust
               end
             end
 
-            def format_tool_call_arguments(tc)
-              return tc.malformed_arguments.to_s if tc.respond_to?(:malformed_arguments?) && tc.malformed_arguments?
-
-              args = tc.arguments
-              return args if args.is_a?(String)
-
-              JSON.generate(args)
-            rescue JSON::GeneratorError
-              args.to_s
-            end
-
             # Capture streaming output and metrics
-            def capture_streaming_output(span, aggregated_chunks, result, existing_messages:, time_to_first_token:)
+            def capture_streaming_output(span, aggregated_chunks, result, messages_before_count:, time_to_first_token:)
               return if aggregated_chunks.empty? && result.nil?
 
-              tool_call_msg = find_streamed_tool_call_message(result, existing_messages)
+              tool_call_msg = find_streamed_tool_call_message(result, messages_before_count)
               output_msg = tool_call_msg || result
               content = extract_message_content(output_msg)
               if content.nil? && (tool_call_msg.nil? || tool_call_msg.equal?(result))
@@ -498,10 +481,9 @@ module Braintrust
               Support::OTel.set_json_attr(span, "braintrust.metrics", metrics) unless metrics.empty?
             end
 
-            def find_streamed_tool_call_message(result, existing_messages)
-              current_messages = respond_to?(:messages) ? messages : nil
-              if current_messages
-                added = current_messages.find { |m| !existing_messages.key?(m) && assistant_tool_calls?(m) }
+            def find_streamed_tool_call_message(result, messages_before_count)
+              if respond_to?(:messages) && messages
+                added = messages[messages_before_count..]&.find { |m| assistant_tool_calls?(m) }
                 return added if added
               end
 
@@ -515,30 +497,21 @@ module Braintrust
             def normalize_finish_reason(msg, has_tool_calls)
               reason = msg.finish_reason if msg.respond_to?(:finish_reason)
               case reason&.to_s
-              when nil, ""
-                has_tool_calls ? "tool_calls" : "stop"
-              when "max_tokens"
-                "length"
-              else
-                reason.to_s
+              when nil, "" then has_tool_calls ? "tool_calls" : "stop"
+              when "max_tokens" then "length"
+              else reason.to_s
               end
             end
 
             def extract_chunks_content(aggregated_chunks)
-              # Extract text from Content objects if present (issue #71)
-              aggregated_content = aggregated_chunks.map { |c|
-                content = c.respond_to?(:content) ? c.content : c.to_s
-                content = content.text if content.respond_to?(:text)
-                content
-              }.join
+              aggregated_content = aggregated_chunks.map { |c| content_text(c.respond_to?(:content) ? c.content : c.to_s) }.join
               aggregated_content.empty? ? nil : aggregated_content
             end
 
             def extract_message_content(msg)
               return nil unless msg.respond_to?(:content) && msg.content
 
-              content = msg.content
-              content = content.text if content.respond_to?(:text)
+              content = content_text(msg.content)
               (content.nil? || (content.respond_to?(:empty?) && content.empty?)) ? nil : content
             end
 
